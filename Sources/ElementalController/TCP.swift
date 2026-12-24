@@ -273,7 +273,7 @@ class TCPClientConnector {
                     logError("\(serviceNameForLogging(device: self.device)) TCP Client got error creating socket: \(error)")
                     self.socket?.close()
                     DispatchQueue.main.sync {
-                        self.delegate?.connectFailed(proto: .tcp)
+                        self.device?.connectFailed(proto: .tcp)
                     }
                     return
                 }
@@ -292,13 +292,14 @@ class TCPClientConnector {
                     }
                 }
             } catch {
-                // TODO: Should this be calling back to delegate or device?
+                // The device owns the public failure event used by reconnect handlers.
+                self.socket?.close()
                 logError("\(serviceNameForLogging(device: self.device)) TCP Client got error connecting socket: \(error)")
                 if Thread.isMainThread {
-                    self.delegate?.connectFailed(proto: .tcp)
+                    self.device?.connectFailed(proto: .tcp)
                 } else {
                     (DispatchQueue.main).sync {
-                    self.delegate?.connectFailed(proto: .tcp)
+                    self.device?.connectFailed(proto: .tcp)
                     }
                 }
             }

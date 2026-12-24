@@ -22,5 +22,9 @@ let package = Package(
             dependencies: ["NetService", "Socket"],
             path: ".",
             sources: ["Sources/ElementalController"]),
+        .testTarget(
+            name: "ElementalControllerTests",
+            dependencies: ["ElementalController"],
+            path: "Tests/ElementalControllerTests"),
         ]
 )
