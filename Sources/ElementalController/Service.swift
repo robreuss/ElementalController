@@ -169,6 +169,16 @@ public class Service: ServiceDelegate {
     
     // Advertise the TCP service
     func publishTCPServiceAdvertisment(onPort: Int) {
+        #if !os(Linux)
+        // Foundation NetService schedules itself on the current run loop.
+        // The socket listener calls here from a worker with no running loop.
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.publishTCPServiceAdvertisment(onPort: onPort)
+            }
+            return
+        }
+        #endif
         if serviceActive {
             publisher = Publisher(delegate: self)
             publisher!.start(serviceName: serviceName, displayName: displayName, proto: .tcp, onPort: onPort)
