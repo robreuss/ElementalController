@@ -104,15 +104,27 @@ class TCPService {
 class TCPClient {
     var device: Device
     var socket: Socket
-    var connected = false
+    private let stateLock = NSLock()
+    private let writeLock = NSLock()
+    private let readLock = NSLock()
+    private var connectionOpen = false
+    private var readerRunning = true
+    var connected: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return connectionOpen }
+        set { stateLock.lock(); connectionOpen = newValue; stateLock.unlock() }
+    }
     var message: Message?
     let elementDataBufferLockQueue = DispatchQueue(label: "elementDataBufferLockQueue")
-    var shouldKeepRunning = true
+    var shouldKeepRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return readerRunning }
+        set { stateLock.lock(); readerRunning = newValue; stateLock.unlock() }
+    }
 
-    init(device: Device, socket: Socket) {
+    init(device: Device, socket: Socket) throws {
         self.device = device
-        connected = true
         self.socket = socket
+        try socket.setBlocking(mode: false)
+        connectionOpen = true
         if !configureLowLatencyTCP(socket) { logError("Could not enable low-latency TCP") }
         self.socket.readBufferSize = device.tcpSocketReadBufferSize
         message = Message()
@@ -123,107 +135,79 @@ class TCPClient {
     }
     
     func send(element: Element) throws {
-        if connected == false {
-            logDebug("\(prefixForLoggingDevice(device: device)) Ignoring send element request because have no connection")
-            throw ElementSendError.attemptToSendNoConnection
-        }
-        do {
-            /* Removed this - it needs to be updated for read/write elements
-            // TODO: Check for nil socket and socket.connected
-            guard let value = element.value else {
-                logError("\(prefixForLoggingDevice(device: device)) Encountered nil value attempting to send element: \(element.displayName)")
-                return false
-            }
- */
-            logVerbose("\(prefixForLoggingDevice(device: device)) Sending element \(element.displayName) message: \(element.encodeAsMessage) over \(element.proto)")
-            try socket.write(from: element.encodeAsMessage(udpIdentifier: (device.udpIdentifier)))
-        } catch {
-            logError("\(prefixForLoggingDevice(device: device)) TCP send failure: \(error)")
+        // Snapshot mutable elements before another producer can update them.
+        let data = element.encodeAsMessage(udpIdentifier: device.udpIdentifier)
+        do { try writeFrame(data) }
+        catch {
             disconnect()
-        }
-    }   
-    
-    // TODO: Consolidate the naming of these methods
-    func disconnect() {
-        if connected {
-            socket.close()
-            connected = false
-            shouldKeepRunning = false
-            if device is ServerDevice {
-                (device as! ServerDevice).disconnected()
-            } else {
-                device.lostConnection()
-            }
+            throw error
         }
     }
-    
-    func shutdown() {
-        logDebug("\(prefixForLoggingDevice(device: device)) Shutting down TCP service")
-        shouldKeepRunning = false
-        socket.close()
-        connected = false
-    }
-    
-    func run() {
-        // Get the global concurrent queue...
-        let queue = DispatchQueue.global(qos: .userInteractive)
-        
-        // Create the run loop work item and dispatch to the default priority global queue...
-        queue.async { [unowned self, socket] in
-            
-            let device = self.device
-            var messageDataBuffer = Data()
-            var readData = Data(capacity: ElementalController.TCPBufferSize)
 
+    private func writeFrame(_ data: Data) throws {
+        writeLock.lock(); defer { writeLock.unlock() }
+        guard connected else { throw ElementSendError.attemptToSendNoConnection }
+        // Small control frames get 200 ms; large image/file frames get a
+        // bounded size allowance, never an unlimited blocking write.
+        try writeTCPFrame(data, descriptor: socket.socketfd,
+                          timeout: max(0.2, min(2, Double(data.count)/500_000)))
+    }
+
+    private func endConnection(notify: Bool) {
+        // A writer owns its descriptor until its bounded operation completes.
+        writeLock.lock()
+        stateLock.lock()
+        let wasOpen = connectionOpen
+        connectionOpen = false; readerRunning = false
+        stateLock.unlock()
+        readLock.lock()
+        if wasOpen { closeTCPSocket(socket) }
+        readLock.unlock()
+        writeLock.unlock()
+        guard wasOpen && notify else { return }
+        DispatchQueue.main.async {
+            // A delayed callback from an old socket cannot retire its replacement.
+            guard self.device.tcpClient === self else { return }
+            self.device.tcpClient = nil
+            if let server = self.device as? ServerDevice { server.disconnected() }
+            else { self.device.lostConnection() }
+        }
+    }
+
+    func disconnect() { endConnection(notify: true) }
+    func shutdown() { endConnection(notify: false) }
+
+    func run() {
+        let descriptor = socket.socketfd
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
+            var messageDataBuffer = Data()
             do {
-                repeat {
-                    let bytesRead = try socket.read(into: &readData)
-                    messageDataBuffer.append(readData)
-                    
-                    while messageDataBuffer.count > 0 && self.shouldKeepRunning {
-                        let (identifier, _, valueData, remainingData) = device.tcpMessage.process(data: messageDataBuffer, proto: .tcp, device: device)
+                while self.shouldKeepRunning {
+                    guard try waitForTCPInput(descriptor) else { continue }
+                    let chunk: Data?
+                    self.readLock.lock()
+                    do {
+                        guard self.connected else { self.readLock.unlock(); break }
+                        chunk = try readTCPChunk(descriptor, capacity: max(4096, min(65536, self.device.tcpSocketReadBufferSize)))
+                    } catch { self.readLock.unlock(); throw error }
+                    self.readLock.unlock()
+                    guard let data = chunk else { self.disconnect(); break }
+                    if data.isEmpty { continue }
+                    messageDataBuffer.append(data)
+                    while !messageDataBuffer.isEmpty && self.shouldKeepRunning {
+                        let (identifier, _, valueData, remainingData) = self.device.tcpMessage.process(data: messageDataBuffer, proto: .tcp, device: self.device)
                         messageDataBuffer = remainingData
                         if identifier == MALFORMED_MESSAGE_IDENTIFIER {
-                            messageDataBuffer = Data()
-                            break
-                        } else if identifier == MORE_DATA_REQUIRED {  // This means there is insufficient data
-                            // We may be caught in a large message we'll never get the rest of, so just exit regardless
-                            // of buffered data
-                            if bytesRead == 0 {
-                                messageDataBuffer = Data()
-                                self.shouldKeepRunning = false
-                            }
-                            
-                            break // Break and get more data from the socket
+                            self.disconnect(); break
                         }
-                        // We have enough data to make an element
-                        device.processMessageIntoElement(identifier: identifier, valueData: valueData)
+                        if identifier == MORE_DATA_REQUIRED { break }
+                        self.device.processMessageIntoElement(identifier: identifier, valueData: valueData)
                     }
-                    
-                    // If there's anything left in the buffer after a disconnect, finish
-                    // processing it
-                    if bytesRead == 0 {
-                        logDebug("\(prefixForLoggingDevice(device: device)) Got disconnect.  Processing buffer (\(messageDataBuffer.count)).  Should keep running: \(self.shouldKeepRunning)")
-                        if messageDataBuffer.count == 0 {
-                            logDebug("\(prefixForLoggingDevice(device: device)) Buffer clear.")
-                            self.disconnect()
-                        }
-                    }
-                    
-                    readData.count = 0
-                } while self.shouldKeepRunning
-            } catch {
-                guard let socketError = error as? Socket.Error else {
-                    logDebug("\(prefixForLoggingDevice(device: device)) Unexpected error by connection at \(socket.remoteHostname):\(socket.remotePort)")
-                    self.connected = false
-                    (DispatchQueue.main).sync {
-                        return
-                    }
-                    return
                 }
-            }
+            } catch { self.disconnect() }
         }
     }
+
 }
 
 // MARK: -
@@ -244,6 +228,10 @@ class TCPClientConnector {
     let socketLockQueue = DispatchQueue(label: "net.simplyformed.socketLockQueue")
     var delegate: TCPClientConnectorDelegate?
     var connection: TCPClient?
+    private let attemptLock = NSLock()
+    private var cancelled = false
+    private var isCancelled: Bool { attemptLock.lock(); defer { attemptLock.unlock() }; return cancelled }
+    func cancel() { attemptLock.lock(); cancelled = true; attemptLock.unlock() }
     
     init(device: ServerDevice) {
         self.device = device
@@ -266,53 +254,37 @@ class TCPClientConnector {
     }
     
     func connectTo(address: String, port: Int) {
-        let queue = DispatchQueue.global(qos: .userInteractive)
-        
-        queue.async { [self] in
-            
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
             do {
-                do {
-                    self.socket = try Socket.create(family: ElementalController.protocolFamily)
-                } catch {
-                    logError("\(serviceNameForLogging(device: self.device)) TCP Client got error creating socket: \(error)")
-                    self.socket?.close()
-                    DispatchQueue.main.sync {
-                        self.device?.connectFailed(proto: .tcp)
+                guard !isCancelled else { return }
+                let candidate = try Socket.create(family: ElementalController.protocolFamily)
+                socket = candidate
+                candidate.readBufferSize = device?.tcpSocketReadBufferSize ?? 4096
+                do { try candidate.connect(to: address, port: Int32(port), timeout: 1500) }
+                catch { candidate.close(); throw error }
+                DispatchQueue.main.async {
+                    guard !self.isCancelled, let device = self.device,
+                          device.tcpClientConnector == nil || device.tcpClientConnector === self else {
+                        candidate.close(); return
                     }
-                    return
-                }
-                if let device = self.device {
-                    self.socket?.readBufferSize = device.tcpSocketReadBufferSize
-                }
-                logDebug("\(prefixForLogging(device: self.device, proto: .tcp)) Connecting to server at \(address) \(port)")
-                try self.socket!.connect(to: address, port: Int32(port))
-                
-                // TODO: Pass socket back to delegate
-                self.device!.tcpClient = TCPClient(device: self.device!, socket: self.socket!)
-                self.device!.tcpClient!.run()
-                if Thread.isMainThread {
-                    try self.device?.connectSuccess(proto: .tcp)
-                } else {
-                    try (DispatchQueue.main).sync {
-                        try self.device?.connectSuccess(proto: .tcp)
+                    do {
+                        let client = try TCPClient(device: device, socket: candidate)
+                        self.connection = client; device.tcpClient = client
+                        do {
+                            try device.connectSuccess(proto: .tcp)
+                            client.run()
+                        } catch { client.disconnect() }
+                    } catch {
+                        candidate.close()
+                        device.connectFailed(proto: .tcp)
                     }
                 }
             } catch {
-                // The device owns the public failure event used by reconnect handlers.
-                self.socket?.close()
-                logError("\(serviceNameForLogging(device: self.device)) TCP Client got error connecting socket: \(error)")
-                if Thread.isMainThread {
+                DispatchQueue.main.async {
+                    guard !self.isCancelled else { return }
+                    if self.device?.tcpClientConnector === self { self.device?.tcpClientConnector = nil }
                     self.device?.connectFailed(proto: .tcp)
-                } else {
-                    (DispatchQueue.main).sync {
-                    self.device?.connectFailed(proto: .tcp)
-                    }
                 }
-            }
-            
-            if self.socket!.isConnected {
-                logDebug("\(prefixForLogging(device: self.device, proto: .tcp)) Client connected to \(address)")
-                self.connection?.connected = true
             }
         }
     }

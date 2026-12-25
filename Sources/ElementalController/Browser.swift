@@ -96,6 +96,9 @@ public class Browser: NSObject, NetServiceDelegate {
     
     // Used to prevent needlessly starting/stopping the browsing service
     public var isBrowsing = false
+    private var desiredService: String?
+    private var retryWork: DispatchWorkItem?
+    private var retryGeneration: UInt64 = 0
     
     public var events = BrowserEventTypes()
     
@@ -123,13 +126,47 @@ public class Browser: NSObject, NetServiceDelegate {
     
     // Kick off the browsing process
     public func browseFor(serviceName: String) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.browseFor(serviceName: serviceName) }
+            return
+        }
+        retryWork?.cancel(); retryWork = nil
+        retryGeneration &+= 1
+        desiredService = serviceName
         self.serviceName = serviceName
         startBrowsing()
+    }
+
+    private func retryDiscovery() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.retryDiscovery() }
+            return
+        }
+        guard let name = desiredService else { return }
+        stopBrowsing()
+        desiredService = name
+        let generation = retryGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.desiredService == name,
+                  self.retryGeneration == generation else { return }
+            self.browseFor(serviceName: name)
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now()+1, execute: work)
     }
     
     // It is not necessary for the user to call this during the
     // normal flow - it's called automatically when a connection is made
     public func stopBrowsing() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.stopBrowsing() }
+            return
+        }
+        retryWork?.cancel(); retryWork = nil
+        retryGeneration &+= 1
+        desiredService = nil
+        netService?.stop(); netService?.delegate = nil; netService = nil
+        resolvingService = false
         if isBrowsing == true {
             logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Stopping browsing for \(serviceName)")
             browser.stop()
@@ -190,7 +227,7 @@ extension Browser: NetServiceBrowserDelegate {
 
     // Resolved a service, execute foundServer handler above
     public func netServiceDidResolveAddress(_ sender: NetService) {
-        if resolvingService == false {
+        if resolvingService == false || netService !== sender {
             logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Ignoring resolution of service name \"\(sender.name)\" because resolution was cancelled.")
         } else {
             if let hostName = sender.hostName {
@@ -198,8 +235,11 @@ extension Browser: NetServiceBrowserDelegate {
             } else {
                 logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Browser successfully resolved (unknown host name)")
             }
-            setupServerDevicefor(aServiceName: serviceName, withDisplayName: sender.name, atHost: sender.hostName!, onPort: sender.port)
+            let host = preferredIPv4Endpoint(sender.addresses ?? []) ?? sender.hostName
+            guard let endpoint = host else { retryDiscovery(); return }
+            // Stop before delivering: a synchronous failure may restart discovery.
             stopBrowsing()
+            setupServerDevicefor(aServiceName: serviceName, withDisplayName: sender.name, atHost: endpoint, onPort: sender.port)
         }
     }
     
@@ -219,20 +259,22 @@ extension Browser: NetServiceBrowserDelegate {
     public func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
         logVerbose("\(formatServiceNameForLogging(serviceName: serviceName)) Browser did not search: \(errorDict)")
         // self.events.browsingError.executeHandlers(contextInfo: ["serviceName": serviceName, "error": errorDict])
-        stopBrowsing()
+        retryDiscovery()
     }
     
     // TODO: Need to handle this more substantially, providing feedback to the user so they
     // can restart the search
     public func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        guard netService === sender else { return }
         logVerbose("\(formatServiceNameForLogging(serviceName: serviceName)) Browser did not resolve: \(errorDict)")
-        stopBrowsing()
+        retryDiscovery()
         // self.events.browsingError.executeHandlers(contextInfo: ["serviceName": serviceName, "error": errorDict])
     }
     
     // Linux versions (error is an Error type rather than a dictionary)
     public func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch error: Error) {
         logVerbose("\(formatServiceNameForLogging(serviceName: serviceName)) Browser did not search: \(error)")
+        retryDiscovery()
         // self.events.browsingError.executeHandlers(contextInfo: ["serviceName": serviceName, "error": error])
     }
     
@@ -253,6 +295,7 @@ extension Browser: NetServiceBrowserDelegate {
     //
     func netServiceDidNotResolve(_ sender: NetService, error: Error) {
         logVerbose("\(formatServiceNameForLogging(serviceName: serviceName)) Failed to resolve server \(sender.type)")
+        if netService === sender { retryDiscovery() }
     }
     
 }

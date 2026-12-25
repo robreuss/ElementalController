@@ -218,9 +218,7 @@ public class Device: Hashable, Equatable {
                 
                 logDebug("\(prefixForLoggingServiceNameUsing(device: self)) \(formatDeviceNameForLogging(deviceName: displayName)) Connected to server.")
                 
-                // Take a brief pause before notifying the user so the server can
-                // get fully configured
-                usleep(750000) 
+                // The service installs handlers before sending this handshake.
                 events.connected.executeHandler(device: self)
                 
             // The client sends the server a device name, which will typically be their
@@ -231,14 +229,8 @@ public class Device: Hashable, Equatable {
                 
             case SystemElements.shutdownMessage.rawValue:
                 logDebug("\(prefixForLoggingServiceNameUsing(device: self)) Received shutdown message")
-                tcpClient?.shutdown()
-                if ElementalController.allowUDPService {
-                    guard let u =  (self as! ServerDevice).udpClient else {
-                        logError("UDPClient not initialized")
-                        return
-                    }
-                    u.shutdown()
-                }
+                if let server = self as? ServerDevice { server.disconnect() }
+                else { tcpClient?.disconnect() }
             default:
                 logError("Received undefined system element")
             }
@@ -299,6 +291,7 @@ public class ServerDevice: Device {
     // But only the client side has a UDP client (data flows in one
     // direction with UDP)
     var udpClient: UDPClient?
+    private var disconnectNotified = false
     
     // System elements
     var udpIdentifierElement = Element()
@@ -316,6 +309,11 @@ public class ServerDevice: Device {
     // Used when a client has found a service and wants to connect to it
     public func connect() {
         logDebug("\(prefixForLoggingServiceNameUsing(device: self)) Connecting to service")
+        tcpClientConnector?.cancel()
+        tcpClient?.shutdown()
+        tcpClient = nil
+        disconnectNotified = false
+        isConnected = false
         udpClient = UDPClient(device: self, port: remoteServerPort)
         tcpClientConnector = TCPClientConnector(device: self)
         tcpClientConnector?.connectTo(address: remoteServerAddress, port: remoteServerPort)
@@ -324,20 +322,25 @@ public class ServerDevice: Device {
     // Disconnect from service and cleanup
     public func disconnect() {
         logDebug("\(prefixForLoggingServiceNameUsing(device: self)) Disconnecting from service")
+        tcpClientConnector?.cancel()
         udpClient?.shutdown()
         tcpClient?.shutdown()
+        tcpClient = nil
         disconnected()  
     }
     
     // When the service goes offline
     public func disconnected() {
+        guard !disconnectNotified else { return }
+        disconnectNotified = true
+        isConnected = false
+        tcpClientConnector?.cancel()
+        tcpClientConnector = nil
+        udpClient?.shutdown()
         events.deviceDisconnected.executeHandler(device: self)
     }
-    
-    override func lostConnection() {
-        super.lostConnection()
-        disconnected()
-    }
+
+    override func lostConnection() { disconnected() }
     
     func sendUDPElement(element: Element) throws {
         if ElementalController.allowUDPService {

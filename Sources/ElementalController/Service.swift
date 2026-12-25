@@ -197,14 +197,21 @@ public class Service: ServiceDelegate {
     
     func clientDeviceConnectedOn(socket: Socket) throws {
         let device = ClientDevice(service: self, serviceName: serviceName, displayName: displayName)
-        device.tcpClient = TCPClient(device: device, socket: socket)
+        device.tcpClient = try TCPClient(device: device, socket: socket)
         device.address = socket.remoteHostname
-        device.tcpClient!.run()
         device.serviceName = serviceName
         device.isConnected = true
         addDevice(device: device)
-        try sendUDPIdentififerToDevice(device: device)
+        // Install application elements before acknowledging or reading the peer.
+        // A client may send immediately after its transport connects.
         deviceConnected(device: device)
+        do {
+            try sendUDPIdentififerToDevice(device: device)
+            device.tcpClient?.run()
+        } catch {
+            device.tcpClient?.disconnect()
+            throw error
+        }
     }
     
     func deviceConnected(device: ClientDevice) {

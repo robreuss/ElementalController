@@ -248,3 +248,25 @@ The Raspberry Pi capability in the framework depends upon the hard work of those
 
 
 
+
+
+## Connection recovery
+
+TCP frames are serialized per connection on nonblocking sockets, with a whole-
+frame write deadline (200 ms for small control/status frames, up to two seconds
+for large image/file frames). An incomplete write retires the connection; its
+remaining bytes are never replayed into a new connection. EOF and read/write
+failure produce one main-thread disconnect event. Connect attempts have a
+1.5-second deadline and cancellation cannot resurrect an old device.
+
+Service application handlers are installed before the handshake is sent and
+before reading client messages. Clients no longer sleep to guess when setup is
+complete. Bonjour prefers an advertised IPv4 address on a local subnet over
+unrelated/private-link or transient link-local addresses, retries discovery
+failures, and cancels pending retries when explicitly stopped.
+
+Run regression tests with `swift test` (use a scratch path on a local disk when
+sources are on an external volume). These cover blocked readers, EOF, immediate
+startup messages, split/coalesced frames, cancellation, endpoint selection and
+failed discovery recovery. Application-level safety freshness and explicit
+rearming are still the application's responsibility.
