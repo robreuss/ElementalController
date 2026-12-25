@@ -87,6 +87,18 @@ public class Device: Hashable, Equatable {
     // to the service
     var tcpClientConnector: TCPClientConnector?
     
+    public var tcpSocketReadBufferSize = 4096 {
+        didSet {
+            logDebug("TCP socket read buffer size set to: \(tcpSocketReadBufferSize)")
+        }
+    }
+    
+    public var udpSocketReadBufferSize = 4096 {
+        didSet {
+            logDebug("UDP socket read buffer size set to: \(udpSocketReadBufferSize)")
+        }
+    }
+    
     // Each type of network connection has it's own instance of
     // the object that provides processing of messages into elements
     lazy var tcpMessage = Message()
@@ -144,7 +156,7 @@ public class Device: Hashable, Equatable {
             preconditionFailure("Attempt to add UDP element but UDP service disallowed in ElementalController")
         } else {
             elements[element.identifier] = element
-            logDebug("\(prefixForLogging(serviceName: serviceName, proto: element.proto)) \(formatDeviceNameForLogging(deviceName: displayName)) Element added: \(element.displayName) (\(element.dataType))")
+            logDebug("\(prefixForLogging(serviceName: serviceName, proto: element.proto)) Element added: \(element.displayName) (\(element.dataType))")
             return element
         }
     }

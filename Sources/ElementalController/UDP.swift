@@ -33,6 +33,7 @@ class UDPClient {
             }
             logDebug("\(serviceNameForLogging(device: device)) Error: \(error)")
         }
+        self.socket?.readBufferSize = device.udpSocketReadBufferSize
     }
     
     func shutdown() {
@@ -109,7 +110,7 @@ open class UDPService {
                     }
                     return // Compiler insists on this
                 }
-                
+
                 logDebug("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) UDP service listening on port \(onPort)")
       
                 // See ElementalController for information about the UDP buffer
@@ -145,7 +146,7 @@ open class UDPService {
                                 messageDataBuffer = remainingData
                                 if identifier == MALFORMED_MESSAGE_IDENTIFIER {
                                     break
-                                } else if identifier == MORE_COMING_IDENTIFIER { // In the case of UDP, we don't buffer so we just grap the next batch of data
+                                } else if identifier == MORE_DATA_REQUIRED { // In the case of UDP, we don't buffer so we just grap the next batch of data
                                     break
                                 } else {
                                     // Process the identity and value of the element, and in turn, call handlers

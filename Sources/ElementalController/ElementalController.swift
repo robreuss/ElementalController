@@ -81,7 +81,7 @@ public class ElementalController {
     
     // An arbitrary number used to identify the start of an element message.
     // Not required, just a mechanism to keep messages aligned.
-    public static var headerIdentifier: UInt32 = 2584594329  {
+    public static var headerIdentifier: UInt32 = UInt32(2951758129).littleEndian  {
         didSet {
             logDebug("Header identifier set to: \(headerIdentifier)")
             logError("Header identifier depracated")

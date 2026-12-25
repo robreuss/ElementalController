@@ -24,7 +24,7 @@ let package = Package(
             sources: ["Sources/ElementalController"]),
         .testTarget(
             name: "ElementalControllerTests",
-            dependencies: ["ElementalController"],
+            dependencies: ["ElementalController", "Socket"],
             path: "Tests/ElementalControllerTests"),
         ]
 )

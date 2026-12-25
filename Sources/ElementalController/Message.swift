@@ -21,15 +21,21 @@ let UDP_ID_BEGINS = HEADER_ID_LENGTH + ELEMENT_ID_LENGTH + ELEMENT_VALUE_LENGTH
 // of different problematic conditions occur.
 let MALFORMED_MESSAGE_IDENTIFIER: Int8 = -128
 
-let MORE_COMING_IDENTIFIER: Int8 = -127
+let MORE_DATA_REQUIRED: Int8 = -127
 
 class Message {
     // Message header identifier is a random pre-generated 32-bit integer used
     // to indicate the start of a message.  It is not required but adds a layer
     // of confirmation of message flow.  An alternative would be to use a checksum
     // but that might have cpu time costs.
-    static let headerIdentifierAsData = Data(bytes: &ElementalController.headerIdentifier, count: MemoryLayout<UInt32>.size)
-    
+    //static let headerIdentifierAsData = Data(bytes: &ElementalController.headerIdentifier, count: MemoryLayout<UInt32>.size)
+    static var headerIdentifierAsData: Data {
+        get {
+            var bigEndianValue = ElementalController.headerIdentifier.bigEndian
+            return Data(bytes: &bigEndianValue, count: MemoryLayout<UInt32>.size)
+        }
+    }
+
     // The length of the header given circumstances and configuration options.
     func expectedHeaderLength(proto: Proto) -> Int {
         var requiredLength = ELEMENT_ID_LENGTH + ELEMENT_VALUE_LENGTH
@@ -91,9 +97,29 @@ class Message {
         // client and server).  This can be disabled to save bandwidth.
         if ElementalController.requireHeaderIdentifier {
             if data.count >= HEADER_ID_LENGTH {
-                let headerID = data.subdata(in: dataPointer..<HEADER_ID_LENGTH)
+                var headerID = data.subdata(in: dataPointer..<HEADER_ID_LENGTH)
+
+                
+                let headerIDValue = headerID.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> UInt32 in
+                    guard let pointer = buffer.baseAddress?.assumingMemoryBound(to: UInt32.self) else {
+                        fatalError("Failed to access base address of the buffer")
+                    }
+                    return UInt32(littleEndian: pointer.pointee)
+                }
+                 
                 dataPointer += HEADER_ID_LENGTH
+                
+                /*
+                let incomingHeaderIDValue = headerID.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> UInt32 in
+                    guard let pointer = buffer.baseAddress?.assumingMemoryBound(to: UInt32.self) else {
+                        fatalError("Failed to access base address of the buffer")
+                    }
+                    return UInt32(bigEndian: pointer.pointee)
+                }
+                 */
+                //let incomingHeaderIDValue = headerID.withUnsafeBytes { $0.load(as: UInt32.self) }
                 if headerID != Message.headerIdentifierAsData {
+                    logError("Incoming header ID: \(headerIDValue), standard header ID: \(ElementalController.headerIdentifier)")
                     return malformedMessageResponse(details: "Non-matching header ID", proto: proto, device: device)
                 }
             } else {
@@ -101,7 +127,7 @@ class Message {
                 
                 // In this case, we don't reset the data stream in the hopes that we'll
                 // get more data that restores the integrity of the current message.
-                return (MORE_COMING_IDENTIFIER, udpIdentifier, Data(), data)
+                return (MORE_DATA_REQUIRED, udpIdentifier, Data(), data)
                 
                 // return malformedMessageResponse(details: "Message processor found no header identifier. ", proto: proto, device: device)
             }
@@ -111,7 +137,7 @@ class Message {
         if data.count < expectedHeaderLength(proto: proto) {
             performanceVars.incompleteMessages += 1
             logVerbose("\(formatProtoForLogging(proto: proto)) Data short of expected header = \(data.count)")
-            return (MORE_COMING_IDENTIFIER, udpIdentifier, Data(), data)
+            return (MORE_DATA_REQUIRED, udpIdentifier, Data(), data)
             // return malformedMessageResponse(details: "Message processor found too little data for a header. ", proto: proto, device: device)
         }
         
@@ -121,7 +147,7 @@ class Message {
         dataPointer += ELEMENT_ID_LENGTH
         
         let lengthOfValueAsData = data.subdata(in: dataPointer..<dataPointer + ELEMENT_VALUE_LENGTH)
-        lengthOfValue = Int(Element.int32Value(data: lengthOfValueAsData))
+        lengthOfValue = Int(Element.uint32Value(data: lengthOfValueAsData))
         if lengthOfValue < 1 {
             return malformedMessageResponse(details: "Element (\(elementIdentifier)) length of value is less than 1.", proto: proto, device: device)
         }
@@ -129,9 +155,10 @@ class Message {
         
         if proto == .udp {
             let udpIdentifierAsData = data.subdata(in: dataPointer..<dataPointer + UDP_ID_LENGTH)
-            udpIdentifier = UInt8(Element.uint8Value(data: udpIdentifierAsData))
+            udpIdentifier = UInt8(Element.uint32Value(data: udpIdentifierAsData))
             dataPointer += UDP_ID_LENGTH
         }
+        
         
         if data.count < (dataPointer + lengthOfValue) {
             logVerbose("\(formatProtoForLogging(proto: proto)) Streamer fetching additional data: current bytes = \(data.count)")
@@ -139,8 +166,9 @@ class Message {
             performanceVars.incompleteMessages += 1
             // In this case, we don't reset the data stream in the hopes that we'll
             // get more data that restores the integrity of the current message.
-            return (MORE_COMING_IDENTIFIER, udpIdentifier, Data(), data)
+            return (MORE_DATA_REQUIRED, udpIdentifier, Data(), data)
         }
+        
         
         if data.count < dataPointer + lengthOfValue {
             return malformedMessageResponse(details: "Length of data is inadequate to the header indication of length.", proto: proto, device: device)

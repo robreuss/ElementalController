@@ -113,6 +113,8 @@ class TCPClient {
         self.device = device
         connected = true
         self.socket = socket
+        if !configureLowLatencyTCP(socket) { logError("Could not enable low-latency TCP") }
+        self.socket.readBufferSize = device.tcpSocketReadBufferSize
         message = Message()
     }
     
@@ -133,7 +135,7 @@ class TCPClient {
                 return false
             }
  */
-            //logDebug("\(prefixForLoggingDevice(device: device)) Sending element message: \(element.encodeAsMessage) over \(element.proto) with value: \(String(describing: element.value))")
+            logVerbose("\(prefixForLoggingDevice(device: device)) Sending element \(element.displayName) message: \(element.encodeAsMessage) over \(element.proto)")
             try socket.write(from: element.encodeAsMessage(udpIdentifier: (device.udpIdentifier)))
         } catch {
             logError("\(prefixForLoggingDevice(device: device)) TCP send failure: \(error)")
@@ -182,18 +184,20 @@ class TCPClient {
                         let (identifier, _, valueData, remainingData) = device.tcpMessage.process(data: messageDataBuffer, proto: .tcp, device: device)
                         messageDataBuffer = remainingData
                         if identifier == MALFORMED_MESSAGE_IDENTIFIER {
+                            messageDataBuffer = Data()
                             break
-                        } else if identifier == MORE_COMING_IDENTIFIER {
+                        } else if identifier == MORE_DATA_REQUIRED {  // This means there is insufficient data
                             // We may be caught in a large message we'll never get the rest of, so just exit regardless
                             // of buffered data
                             if bytesRead == 0 {
                                 messageDataBuffer = Data()
                                 self.shouldKeepRunning = false
                             }
-                            break
-                        } else {  // TODO: Add constant for no identifier (because TCP) here
-                            device.processMessageIntoElement(identifier: identifier, valueData: valueData)
+                            
+                            break // Break and get more data from the socket
                         }
+                        // We have enough data to make an element
+                        device.processMessageIntoElement(identifier: identifier, valueData: valueData)
                     }
                     
                     // If there's anything left in the buffer after a disconnect, finish
@@ -277,7 +281,9 @@ class TCPClientConnector {
                     }
                     return
                 }
-                
+                if let device = self.device {
+                    self.socket?.readBufferSize = device.tcpSocketReadBufferSize
+                }
                 logDebug("\(prefixForLogging(device: self.device, proto: .tcp)) Connecting to server at \(address) \(port)")
                 try self.socket!.connect(to: address, port: Int32(port))
                 
