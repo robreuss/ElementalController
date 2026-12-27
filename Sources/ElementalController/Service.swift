@@ -130,13 +130,15 @@ public class Service: ServiceDelegate {
         for device: ClientDevice in devices.values {
             logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Device TCP client being shutdown: \(device.displayName)")
             device.shutdownMessageElement.value = "Shutting down services"
-            device.isConnected = false
             do {
                 try device.send(element: (device.shutdownMessageElement))
-                device.tcpClient?.shutdown()
             } catch {
                 logError("Unable to send shutdown message to client because send failed: \(error)")
             }
+            // Closing is unconditional: a peer may already have vanished, or
+            // its write may fail while the app is returning from suspension.
+            device.tcpClient?.shutdown(); device.tcpClient = nil
+            device.isConnected = false
         }
         usleep(1000) // Let the shutdown messages get processed
         
