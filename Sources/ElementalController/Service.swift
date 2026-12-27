@@ -130,6 +130,7 @@ public class Service: ServiceDelegate {
         for device: ClientDevice in devices.values {
             logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Device TCP client being shutdown: \(device.displayName)")
             device.shutdownMessageElement.value = "Shutting down services"
+            device.isConnected = false
             do {
                 try device.send(element: (device.shutdownMessageElement))
                 device.tcpClient?.shutdown()
@@ -158,6 +159,8 @@ public class Service: ServiceDelegate {
         }
 
         devices.removeAll() // Clear out the dictionary of devices used for UDP ids
+        // Release retired socket/publisher ownership after shutdown.
+        udpService = nil; tcpService = nil; publisher = nil
     }
     
     // Start the TCP service - this will give us an assigned port if passed a zero value
@@ -196,6 +199,7 @@ public class Service: ServiceDelegate {
     }
     
     func clientDeviceConnectedOn(socket: Socket) throws {
+        guard serviceActive else { socket.close(); return }
         let device = ClientDevice(service: self, serviceName: serviceName, displayName: displayName)
         device.tcpClient = try TCPClient(device: device, socket: socket)
         device.address = socket.remoteHostname
@@ -305,10 +309,10 @@ class Publisher: NSObject, NetServiceDelegate {
     }
     
     func stop() {
-        if isPublished {
-            logDebug("\(prefixForLogging(serviceName: serviceName, proto: .tcp)) Shutting down TCP service publisher")
-            netService?.stop()
-        }
+        // A registration can still be pending when the app is interrupted.
+        // Stopping only after didPublish leaves a ghost advertisement behind.
+        logDebug("\(prefixForLogging(serviceName: serviceName, proto: .tcp)) Shutting down TCP service publisher")
+        netService?.stop(); isPublished = false
     }
     
     public func netServiceWillPublish(_ sender: NetService) {
