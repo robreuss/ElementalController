@@ -370,7 +370,10 @@ public class Device: Hashable, Equatable {
         guard let element = elements[identifier] else { return }
         let value: ElementValue
         do { value = try ElementValue(dataType: element.dataType, payload: valueData) }
-        catch { connectionError = error; tcpClient?.disconnect(); return }
+        catch {
+            logError("Invalid payload for element \(identifier) (expected \(element.dataType), received \(valueData.count) bytes): \(error)")
+            connectionError = error; tcpClient?.disconnect(); return
+        }
         if identifier >= 0 {
             publishReception(.value(identifier: identifier, value: value), proto: proto, receivedAt: receivedAt)
             guard legacyValuesEnabled && element.legacyValueDeliveryEnabled else { return }
