@@ -1,272 +1,163 @@
-# Elemental Controller
-Intended for Swift developers, this framework implements a simple application layer protocol over TCP and UDP to provide a lean, low latency, and event-driven approach to controlling devices in a LAN-based environment.  It is designed for use cases such as controlling a Raspberry Pi robot on a LAN rather than managing a large fleet of agricultural sensors across the world.  
+# ElementalController
 
-It runs on iOS, MacOS, tvOS and Linux.
+ElementalController is a Swift library for exchanging typed controls and telemetry over TCP and UDP on a local network. One package supplies client, service and Bonjour discovery support. The compact wire format remains compatible with existing ElementalController peers.
 
-Conceptually, the framework is built up around the notion of a set of type-specific control "elements" which are defined at compile time. A reference ID and element definition common to both endpoints provides the basis for the exchange of element data, within a tiny message envelope.  At the end-point, a message is decoded and a handler block triggered by the event. This occurs over TCP and UDP services that are managed by the framework.
+Established connections receive and decode frames independently of the main thread. Applications can consume immutable reception snapshots through a callback subscription or an asynchronous sequence. Existing element callbacks still run on the main thread with their original `Element` and `Device` objects.
 
-It is a single codebase for both client and server.
+## Requirements and installation
 
-An alternative to utilizing raw TCP or UDP, it offers:
+The package requires Swift 5.5 or newer and builds in Swift 5 language mode; strict Swift 6 concurrency mode is not claimed. Apple deployment minimums are macOS 12, iOS 15 and tvOS 15. The Linux compatibility baseline is Swift 5.5.2 on aarch64. Older Linux Foundation lacks Sendable annotations for Data and UUID; the package supplies a compiler-gated compatibility bridge for those value types only. Mutable Device/Element objects remain outside the concurrency-safe snapshot API. See [verification](Documentation/Concurrency-Verification.md) for the exact toolchains and checks run for this change; a declared platform is not evidence of a device runtime test.
 
-* Easy service publishing and discovery
-* Easy making of and managing connections
-* A lightweight message protocol
-* Application-level event-driven model
-* Strongly-typed approach
+Add the repository with Swift Package Manager. Until a release containing the concurrency APIs is tagged, select the upgraded `master` revision and pin the resolved commit in your application:
 
-## Features
-* Works on iOS, tvOS, macOS and Linux (tvOS not tested yet)
-* Tested on Ubuntu, Ubuntu Mate and Raspberian
-* Tested on the Raspberry Pi and Raspberry Pi Zero
-* Any instance can be a client or server or both, enabling a variety of network topologies
-* Any instance can connect to or publish multiple services
-* Support for the selective use of TCP or UDP per element
-* Performance benefits of UDP for certain applications
-* Open, persistent, bi-drectional connections using TCP
-* Event-oriented handling of incoming elements (block-based)  
-* Dynamic or static port assignment with Zeroconf service discovery
-
-## Limitations (esp. compared to MQTT and HTTP/WebSockets)
-* More focused on LAN than on WAN or Internet 
-* Not really designed with low power in mind
-* Different approach to QoS than pub/sub approach (MQTT)
-* No security yet (coming soon, SSL/TLS)
-* Lacks industry standardization and focused instead on Swift, Linux and iOS integrations
-
-## Use cases
-### Sensors
-Any simple sensor-based application where you want to send information from a Raspberry Pi to another Linux device/machine or to an iOS device.  For example, a set of atmospheric sensors can be easily intefaced with by defining an element for each data source (temp, humidity, barometric pressure), and setting up timers to send the data.  ElementalController makes it easy to set up the services, channels and client to make something like that work quickly, in a few lines of code.
-### Robotics
-Controlling a robot that has a Raspberry Pi on-board using an iPhone.  Motion data can be sent from the iPhone at it's highest sampling rates (~100 Hz), providing precision control.  And accelerometer data from the Pi can be sent back to the phone based on the robot's motion, along with proximity sensing data, collision-detection and imaging data.  
-### Sound Synthesis
-The iPhone or iPad can make an excellent input device for a sound synthesizer project where it is critical to minimize latency and maximize throughput when using motion data or rapid-motion touch at 120 Hz to generate and shape sound.  The ease with which elements can be setup make it trivial to define a large number of controls and to write block-based code to implement the element-specific functionality on the receiving end.
-### Coordinating an Array or Cluster
-It's easy to setup multiple services or handle connections from multiple clients, so in scenarios where a set of Raspberry Pi's are used in a simple array or cluster, the framework can be a useful tool to control nodes and receive status information from them.
-
-## Sample Apps
-[iOS](https://github.com/robreuss/ElementalController_iOS_Sample) and [Linux / macOS](https://github.com/robreuss/ElementalController_Linux_Sample) sample applications are available to be used as a pair in demonstrating client-server interaction and the basic workflow of ElementalController. 
-## Details
-### Latency
-During informal testing, latency was measured by sending a Unix timestamp (64 bits) as a  payload from an iOS device (client) to a Raspberry Pi 3 Model B (server) over TCP and measuring the elapsed time for a round trip.  On my home WiFi, sending 90 messages/second, latency was typically about 15ms for the round trip when averaged over 20,000 messages.  That was equivilent to the ping response times tested during the same session, suggesting little or no overhead beyond underlying network performance.
-### Throughput
-During informal testing, throughput was measured by sending a 64-bit element message every 1/10th of a millisecond.  Transmission occured from an iPhone X to a Raspberry Pi 3 Model B and approximately 3500 messages/second were processed inclusive of event handling.
-### Message Envelope
-Messages sent over TCP have a message envelope of 5 bytes which precede the value data, which is of variable length depending on data type.  UDP message envelopes are 6 bytes to accomodate a UDP device identifier, required to identify clients given the connectionless state of a UDP service.
-  
-* **_1 Byte_**: An element identifier that refers to a data structure shared by both end points, containing the element display name, type and network protocol (TCP or UDP).  
-* **_4 bytes_**: An integer indicating the length in bytes of the value of the element.
-* **_1 byte_**: UDP device identifier, an integer that identifies the device that has sent a UDP message.  _Only used with UDP data._
-* **_Variable_**: The data value itself, which could be a fixed length, in the case of integers, Float or Double, or variable in the case of a String or Data element.
-### TCP and UDP Support
-When an Elemental Controller service is setup, both a TCP and UDP service are established on the same port, which could be a static port you set or a port dynamically allocated by the OS (by specifying a port of "0").  Establishing these dual channels is handled automatically. A setting is available to disable UDP if you wish.  
-
-Since TCP is a connection-oriented protocol, whereas UDP only supports communication from the client to the server, it supports bi-directional communication, while UDP is unidirectional.  
-
-Each individual element has a prototype property, either TCP and UDP. You can mix and match protocols on the elements that compose your set on the basis of whether you need reliability (TCP) or performance (UDP) per element.  You should prefer TCP if you need to transfer larger messages, such as files, whereas UDP is more appropriate to streaming large numbers of small messages quickly.    
-## Installation 
-### On Linux and macOS
-#### Swift Package Manager
-A `Package.swift` file is provided in the respository and usage is typical of SPM.  On Linux, it will add both [BlueSocket](https://github.com/IBM-Swift/BlueSocket) and [NetService](https://github.com/Bouke/NetService).  Your Swift `Package.swift` would look something like this:
 ```swift
-// swift-tools-version:4.1
-// The swift-tools-version declares the minimum version of Swift required to build this package.
+// swift-tools-version:5.5
 import PackageDescription
 
 let package = Package(
-    name: "ElementalController_Linux_Sample",
+    name: "TelemetryClient",
+    platforms: [.macOS(.v12)],
     dependencies: [
-        .package(url: "https://github.com/robreuss/ElementalController.git", from: "0.0.100")
-        //.package(url: "https://github.com/robreuss/ElementalController.git", .branch("develop")),
+        .package(url: "https://github.com/robreuss/ElementalController.git", .branch("master"))
     ],
     targets: [
-        .target(
-            name: "ElementalController_Linux_Sample",
-            dependencies: ["ElementalController"]),
+        .executableTarget(name: "TelemetryClient", dependencies: ["ElementalController"])
     ]
 )
 ```
 
-#### Server-side Swift Version
-Swift 4.1.3 is recommended and has been tested on Raspbian Stretch, Ubuntu Mate 16.04 and Ubuntu 16.04.  There are links at the top of [this page](https://www.uraimo.com/2018/06/13/A-big-update-on-Swift-4-1-2-for-raspberry-pi-zero-1-2-3/) to download different flavors of Linux and ARM hardware.
-#### Use of a .local Host Domain
-Note that your hostname on Linux must end with the local domain, for example:
+Linux service discovery uses NetService and Avahi. Install the development headers supplied by your distribution, for example `sudo apt install libavahi-compat-libdnssd-dev`. Keep an active run loop for Bonjour publishing/discovery and enabled legacy callbacks. Known-endpoint clients can use immutable reception with legacy value delivery disabled, as shown below. Apple applications also need their normal local network privacy and Bonjour service declarations.
 
-```myhostname.local```
-#### Avahi
-You will need to install Avahi with the following Apt command to support publishing services under Linux:
+## Client with an independent callback
 
-```sudo apt install libavahi-compat-libdnssd-dev```
-### Installation on iOS / tvOS and macOS
-### CocoaPods
-Coming soon.  For now use Carthage to intgrate the iOS/macOS/tvOS frameworks, or just clone the repo and add the files to your project directly.
-### Carthage
-Using a Cartfile, you get the ElementalController framework automatically compiled for iOS, tvOS, and macOS.  Here's what you need to add to your Cartfile, which must be located in your project directory:
+Install element definitions and observations before connecting. Keep the observation token alive; releasing or cancelling it stops that subscriber. Each observer has its own serial worker and bounded queue, so a slow observer does not block socket draining or another observer.
 
-`github "robreuss/ElementalController" ~> 0.0.4`
-
-Then you run the command `carthage update`.
-
-Once the frameworks are compiled, you'll find *ElementalController.framework* and *Socket.framework* available in your project folder under "Carthage/Build". Add both to the Embedded Binaries section of your target settings.
-
-Additional important steps described [here](https://github.com/Carthage/Carthage/blob/5fd867c4895b4f59d70181dec169a1644f4430e3/README.md#adding-frameworks-to-an-application).
-## Basic Use
-### Sample Applications
-The sample applications for [iOS](https://github.com/robreuss/ElementalController_iOS_Sample) and [Linux / macOS](https://github.com/robreuss/ElementalController_Linux_Sample) are the best way to get to know how to use ElementalController. 
-### Simple Client-Side Example 
-Here's an example of setting up the framework with a few elements on the client side.  This is not a complete representation of available functionality.  
-
-Counter-intuitively, elements and their handlers are defined first, and the command to connect follows that.
-
-```swift
-import ElementalController
-
-// Elements are identified by an integer that
-// gets transfered with it's value
-
-enum ElementIdentifier: Int8 {
-    
-    case brightness = 1
-    case backlight = 2
-
-}
-    
-var elementalController = ElementalController()
-elementalController.setupForBrowsingAs(deviceNamed: "Rob's iPhone")
-    
-// Before starting to browse, setup handlers...
-elementalController.browser.events.onFoundServer.handler { serverDevice in
-    
-    // Attach elements to server...
-    let brightness = serverDevice.attachElement(
-        Element(identifier: ElementIdentifier.brightness.rawValue,
-                displayName: "Brightness",
-                proto: .tcp,
-                dataType: .Float))
-    
-    let backlight = serverDevice.attachElement(
-        Element(identifier: ElementIdentifier.backlight.rawValue,
-                displayName: "Backlight",
-                proto: .tcp,
-                dataType: .Float))
-    
-    // Once connected, you can send elements to the server...
-    serverDevice.events.onConnect.handler = {serverDevice in
-        
-        if let brightness = serverDevice.getElementWith(identifier: ElementIdentifier.brightness.rawValue) {
-            brightness.floatValue = Float(0.0)
-            let sendSuccess = serverDevice.send(element: brightness)
-        } else {
-            logError("Unable to find brightness element")
-        }
-    }
-    
-    // Finally, connect to the server!
-    serverDevice.connect()
-}
-    
-// Start browsing for the service...
-elementalController.browser.browse(serviceName: "screen_control")
-
-```
-### Simple Server-Side Example
-Code for the server side follows a similar pattern as the client side, with element and handler definition first and publishing only once those are done:
 ```swift
 import ElementalController
 import Foundation
-import Dispatch
-import Glibc
 
-class MainProcess {
+let controller = ElementalController()
+var statusObservation: ReceptionObservation?
+controller.setupForBrowsingAs(deviceNamed: "Telemetry monitor")
 
-    // Hold a reference to our instance of EC so it doesn't deinitialize
-    // You can have more than one of these to run multiple servers/clients
-    var elementalController = ElementalController()
-    
-    // Element identifiers must be the same as the client side
-    enum ElementIdentifier: Int8 {
-        
-        case brightness = 1
-        case backlight = 2
-        
-    }
-    
-    func start() {
-
-        elementalController.setupForService(serviceName: "screen_control", displayName: "My server")
-        
-        elementalController.service.events.deviceConnected.handler = { _, device in
-                
-                // Attach elements to client device...
-                let brightness = device.attachElement(
-                    Element(identifier: ElementIdentifier.brightness.rawValue,
-                            displayName: "Brightness",
-                            proto: .tcp,
-                            dataType: .Float))
-                
-                let backlight = device.attachElement(
-                    Element(identifier: ElementIdentifier.backlight.rawValue,
-                            displayName: "Backlight",
-                            proto: .tcp,
-                            dataType: .Float))
-                
-                brightness.handler = { element, _ in
-                    logDebug("Server received a brightness element: \(element.floatValue ?? "")")
-                }
-                
-                backlight.handler = { element, _ in
-                    logDebug("Server received a backlight element: \(element.floatValue  ?? "")")
-                }
-                
+controller.browser.events.foundServer.handler = { device in
+    _ = device.attachElement(Element(identifier: 1, displayName: "Status",
+                                      proto: .tcp, dataType: .String))
+    statusObservation = device.observeReceptions(
+        bufferLimit: 256,
+        onTermination: { error in
+            if let error = error { print("Observation ended:", error) }
         }
-        
-        // Setting this to port "0" will automatically select an available port
-        elementalController.service.publish(onPort: 0)
+    ) { reception in
+        // This callback does not run on the main thread. Keep application state
+        // on this worker or protect it with the application's own isolation.
+        if case .value(identifier: 1, value: .string(let status)) = reception.kind {
+            print(status, "received", reception.age, "seconds ago")
+        }
+        if case .disconnected = reception.kind { print("Connection lost") }
     }
-    
-    
+    device.connect()
+}
+controller.browser.browseFor(serviceName: "telemetry")
+RunLoop.main.run()
+```
+
+Discovery and the initial service handler installation may require the main run loop. Their availability is separate from established TCP/UDP reception and fault observation. A headless program must still provide the run loop required by its discovery/setup API; moving a callback to a worker does not remove Bonjour's platform requirements.
+
+## Asynchronous consumption and sending
+
+`Device.receptions()` creates a single-consumer asynchronous sequence. Each call creates a separate subscriber. Cancel the owning task or call `stream.cancel()` to stop it. Overflow throws `ReceptionError.bufferOverflow`; no value or lifecycle event is silently skipped.
+
+```swift
+func monitor(_ device: Device) async {
+    let stream = device.receptions(bufferLimit: 256, byteLimit: 8 * 1024 * 1024)
+    defer { stream.cancel() }
+    do {
+        for try await reception in stream {
+            if let value = reception.value {
+                print(reception.elementIdentifier!, value, reception.age)
+            }
+        }
+    } catch is CancellationError {
+        // The consumer was stopped.
+    } catch {
+        print("Observation failed:", error)
+    }
 }
 
-var process = MainProcess()
-process.start()
-
-// Prevent our instance of MainProcess from being destroyed
-withExtendedLifetime((process)) {
-    RunLoop.main.run()
+func sendStatus(_ device: Device) async throws {
+    try await device.sendValue(.string("ready"), identifier: 1)
 }
 ```
-## Thanks
-ElementalController depends on the following projects:
-#### NetService
-Linux-side Zeroconf functionality (publishing and browsing of services) is thanks to [NetService](https://github.com/Bouke) by [Bouke Haarsma](https://github.com/Bouke).  
-#### BlueSocket
-TCP and UDP functionality is thanks to [BlueSocket](https://github.com/IBM-Swift/BlueSocket).
-#### Swift on ARM Community
-The Raspberry Pi capability in the framework depends upon the hard work of those who have brought Swift to ARM.
 
+For a resolved `ServerDevice`, `try await device.connectAsync()` awaits the connection handshake; its timeout can be configured with `connectAsync(timeout:)`. Install incoming element definitions and subscriptions first. Calling it starts a connection attempt, so do not also call `connect()` for the same attempt. Cancelling a connection attempt cannot resurrect it later.
 
+A headless client with a known endpoint can avoid Bonjour and the legacy value mirror. Set the opt-out before connecting so a permanently idle main queue cannot accumulate one legacy entry per telemetry frame:
 
+```swift
+func consumeKnownEndpoint() async throws {
+    let device = ServerDevice(serviceName: "telemetry", host: "192.0.2.10", port: 5000)
+    device.legacyValueDeliveryEnabled = false
+    _ = device.attachElement(Element(identifier: 1, displayName: "Status",
+                                      proto: .tcp, dataType: .String))
+    let stream = device.receptions()
+    defer { stream.cancel(); device.disconnect() }
+    try await device.connectAsync()
+    for try await reception in stream {
+        if let status = reception.value?.stringValue { print(status, reception.age) }
+    }
+}
+```
 
+The opt-out disables mutable incoming value updates and their legacy element callbacks. Independent subscriptions still receive all tagged snapshots. Legacy lifecycle callbacks remain available on main; none are installed by default. For a mixed UI/control device, set `element.legacyValueDeliveryEnabled = false` on only the high-rate critical elements and leave display elements enabled.
 
+`send(value:identifier:proto:)` is the synchronous immutable-value send API. `sendValue(_:identifier:proto:)` captures the frame before dispatching blocking socket work away from the caller's executor. Per-connection writes serialize whole frames. The async sender admits at most 256 outstanding submissions and 64 MiB per device, including its in-flight write; excess submissions throw `ConnectionDeliveryError.pendingSendOverflow`. Successful completion means the local transport accepted the entire frame; it is not a remote application acknowledgement. A write failure or incomplete frame retires that connection, and remaining bytes are never replayed on a replacement. Cancellation cannot promise to retract bytes already written.
 
+## Service and existing callbacks
 
-## Connection recovery
+Legacy callbacks remain useful for UI work. Each captured value is applied immediately before its ordered main-thread callback, preserving object identity and the value of that frame. Configure the service's handler before publishing; it installs application elements before the handshake and before reading incoming frames.
 
-TCP frames are serialized per connection on nonblocking sockets, with a whole-
-frame write deadline (200 ms for small control/status frames, up to two seconds
-for large image/file frames). An incomplete write retires the connection; its
-remaining bytes are never replayed into a new connection. EOF and read/write
-failure produce one main-thread disconnect event. Connect attempts have a
-1.5-second deadline and cancellation cannot resurrect an old device.
+```swift
+let controller = ElementalController()
+controller.setupForService(serviceName: "telemetry", displayName: "Example service")
+controller.service.events.deviceConnected.handler = { _, device in
+    let status = device.attachElement(Element(identifier: 1, displayName: "Status",
+                                              proto: .tcp, dataType: .String))
+    status.handler = { element, _ in
+        // Main thread; suitable for updating UI.
+        print(element.stringValue ?? "")
+    }
+}
+try controller.service.publish(onPort: 0)
+RunLoop.main.run()
+```
 
-Service application handlers are installed before the handshake is sent and
-before reading client messages. Clients no longer sleep to guess when setup is
-complete. Bonjour prefers an advertised IPv4 address on a local subnet over
-unrelated/private-link or transient link-local addresses, retries discovery
-failures, and cancels pending retries when explicitly stopped.
+Existing `device.send(element:)` calls continue to work. Their outgoing payload is captured once for both the length and bytes. Concurrent producers should prefer immutable sends: setting a shared element and sending it are still two separate application operations. Keep element definitions (`identifier`, `dataType`, `proto`) stable after connection setup. Mutable legacy objects are not transferable concurrency-safe snapshots.
 
-Run regression tests with `swift test` (use a scratch path on a local disk when
-sources are on an external volume). These cover blocked readers, EOF, immediate
-startup messages, split/coalesced frames, cancellation, endpoint selection and
-failed discovery recovery. Application-level safety freshness and explicit
-rearming are still the application's responsibility.
+## Buffering, ordering and freshness
+
+- Every `Reception` contains an immutable `ElementValue`, stable device ID, connection generation, sequence number, transport and local monotonic receipt time. All 17 wire value types are represented, including float tuples and the 16-component matrix.
+- Independent subscriptions default to 256 queued events and 8 MiB of retained event data. Either bound terminates only that subscriber with an explicit error. Account for snapshot metadata as well as payload when choosing a byte limit. Cancellation drops queued work; a callback already running may finish.
+- The legacy main-thread adapter defaults to 1,024 events and 32 MiB. Set `device.legacyBufferLimit` and `device.legacyByteLimit` before connecting. Overflow retires the connection and records `ConnectionDeliveryError.legacyBufferOverflow` in `device.lastConnectionError`; applications must recover explicitly.
+- TCP payloads default to a 32 MiB maximum, configurable with `device.maximumFramePayloadBytes` before connecting. An oversized advertised frame is rejected before accumulating its payload. Raw TCP accumulation is also bounded. Large images or meshes require a deliberate payload and subscription byte budget.
+- TCP frames retain per-connection order. The receiver rejects frames from retired connections and the legacy adapter fences pending callbacks from superseded generations. Independent subscriptions retain tagged history; check the generation before applying a delayed event to current control state and again after work that spans suspension or another queue. A callback already executing at replacement cannot be recalled.
+- Receipt time records local reception, not delayed delivery time and not the remote capture time. Use `reception.age` or `receivedAtUptimeNanoseconds` for local freshness checks. Carry any remote observation age separately. UI delivery, a heartbeat or successful sending must never renew a stale motion command by itself.
+- UDP is client-to-service, unreliable and connectionless. It has no total order with TCP and supplies no remote acknowledgement. The service accepts at most 254 connections over a single Service instance and then rejects further connections, because UDP device IDs are not reused during that instance. Its local generation checks do not add a generation identifier to the compatible wire format. See the migration guide for this limitation.
+
+If a display only needs the latest value, coalesce explicitly after consuming snapshots. Commands and lifecycle consumers should treat overflow as a fault, reset their local authority and reconnect as required. The library does not arm actuators, establish application ownership or enforce a robot's command expiry.
+
+## Wire format and transport limits
+
+Both endpoints must agree on each element's identifier, type and protocol. Nonnegative signed 8-bit identifiers are for applications; negative identifiers are reserved for system messages. The standard envelope is one identifier byte and four little-endian payload-length bytes. UDP adds one device-identifier byte after the length. Numeric payloads retain the existing little-endian encodings on the supported Apple/aarch64 Linux platforms; strings use UTF-8. Empty String and Data payloads are accepted by the upgraded receiver; older peers may reject those zero-length frames. Fixed-width numeric values still require their exact payload size. The optional legacy header identifier remains supported.
+
+TCP control writes have a 200 ms whole-frame deadline, with a bounded size allowance up to two seconds for large frames. TCP connect attempts have a 1.5 second transport deadline. These are failure bounds, not real-time latency guarantees. Scheduling, network conditions, discovery and application work affect observed latency.
+
+There is no authentication or encryption. Use the library only in a network environment appropriate to that limitation, and enforce authorization, expiry and acknowledgements in the application when required. UDP should not carry reliable commands or large payloads.
+
+## Migration and verification
+
+See [the migration guide](Documentation/Concurrency-Migration.md) for moving a control loop away from UI callbacks, cancellation semantics and compatibility changes. Run `swift test`; when sources are on an external volume, use a scratch directory on the local disk, such as `swift test --scratch-path /tmp/elemental-controller-build`.
+
+The regression suite covers real loopback reception while the main thread is blocked, immutable values and golden wire bytes, bounded slow consumers, asynchronous cancellation, concurrent frame sends, connection generation replacement, startup installation, fragmented/coalesced reads, EOF, blocked writes and discovery recovery. [Verification evidence](Documentation/Concurrency-Verification.md) distinguishes package tests, Apple builds, Linux compatibility and physical acceptance.
+
+ElementalController depends on [BlueSocket](https://github.com/IBM-Swift/BlueSocket) and [NetService](https://github.com/Bouke/NetService).

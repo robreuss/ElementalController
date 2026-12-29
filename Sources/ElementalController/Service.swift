@@ -25,14 +25,13 @@ public class ServiceEvent {
     
     func executeHandler(device: Device) {
         
-        if let h = handler {
-            if Thread.isMainThread {
-                h(self, device)
-            } else {
-                (DispatchQueue.main).sync {
-                    h(self, device)
-                }
-            }
+        guard let h = handler else { return }
+        if type == .deviceConnected {
+            // This is the explicit legacy installation barrier, before handshake/read.
+            if Thread.isMainThread { h(self, device) }
+            else { DispatchQueue.main.sync { h(self, device) } }
+        } else {
+            device.deliverLegacy(terminal: type == .deviceDisconnected) { h(self, device) }
         }
     }
 
@@ -95,7 +94,14 @@ public class Service: ServiceDelegate {
     var publisher: Publisher?
     
     // Keeps a hash of client devices and their udpIdentifier (and to assign udpIdentifier)
-    var devices: [UInt8: ClientDevice] = [:]
+    private let stateLock = NSRecursiveLock()
+    private var deviceStorage: [UInt8: ClientDevice] = [:]
+    // Never reuse an 8-bit UDP identity within this service instance. Otherwise
+    // delayed datagrams from a retired TCP generation could target a new peer.
+    private var usedUDPIdentifiers: Set<UInt8> = []
+    var devices: [UInt8: ClientDevice] {
+        stateLock.lock(); defer { stateLock.unlock() }; return deviceStorage
+    }
     
     var tcpServiceDevice: ServiceDevice?
     var udpServiceDevice: ServiceDevice?
@@ -105,7 +111,11 @@ public class Service: ServiceDelegate {
     var isPublished: Bool = false
     var displayName: String = ""
     
-    var serviceActive = true
+    private var active = true
+    var serviceActive: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return active }
+        set { stateLock.lock(); active = newValue; stateLock.unlock() }
+    }
     
     public var events: ServiceEventTypes
     
@@ -125,9 +135,15 @@ public class Service: ServiceDelegate {
     }
     
     public func stopService() {
-        serviceActive = false
+        stateLock.lock()
+        active = false
+        let retiringDevices = deviceStorage
+        let retiringUDP = udpService, retiringTCP = tcpService, retiringPublisher = publisher
+        deviceStorage.removeAll()
+        udpService = nil; tcpService = nil; publisher = nil
+        stateLock.unlock()
         logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Shutting down service")
-        for device: ClientDevice in devices.values {
+        for device: ClientDevice in retiringDevices.values {
             logDebug("\(formatServiceNameForLogging(serviceName: serviceName)) Device TCP client being shutdown: \(device.displayName)")
             device.shutdownMessageElement.value = "Shutting down services"
             do {
@@ -137,54 +153,58 @@ public class Service: ServiceDelegate {
             }
             // Closing is unconditional: a peer may already have vanished, or
             // its write may fail while the app is returning from suspension.
-            device.tcpClient?.shutdown(); device.tcpClient = nil
-            device.isConnected = false
+            device.localShutdown()
         }
         usleep(1000) // Let the shutdown messages get processed
         
-        if let udp = udpService {
+        if let udp = retiringUDP {
             udp.shutdown()
         } else {
             logDebug("Attempted to shutdown UDP service but was already shutdown")
         }
         
-        if let tcp = tcpService {
+        if let tcp = retiringTCP {
             tcp.shutdown()
         } else {
             logDebug("Attempted to shutdown TCP service but was already shutdown")
         }
         
-        if let pub = publisher {
+        if let pub = retiringPublisher {
             pub.stop()
         } else {
             logDebug("Attempted to shutdown publisher service but was already shutdown")
         }
 
-        devices.removeAll() // Clear out the dictionary of devices used for UDP ids
-        // Release retired socket/publisher ownership after shutdown.
-        udpService = nil; tcpService = nil; publisher = nil
+
     }
     
     // Start the TCP service - this will give us an assigned port if passed a zero value
     public func publish(onPort: Int) throws {
-        serviceActive = true
+        stateLock.lock(); defer { stateLock.unlock() }
+        active = true
         tcpService = TCPService(parentServer: self)
         try tcpService!.listenForConnections(onPort: onPort)
     }
     
+    func ownsListener(_ listener: TCPService) -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }; return active && tcpService === listener
+    }
+
     // Advertise the TCP service
-    func publishTCPServiceAdvertisment(onPort: Int) {
+    func publishTCPServiceAdvertisment(onPort: Int, from listener: TCPService? = nil) {
         #if !os(Linux)
         // Foundation NetService schedules itself on the current run loop.
         // The socket listener calls here from a worker with no running loop.
         if !Thread.isMainThread {
             DispatchQueue.main.async {
-                self.publishTCPServiceAdvertisment(onPort: onPort)
+                self.publishTCPServiceAdvertisment(onPort: onPort, from: listener)
             }
             return
         }
         #endif
-        if serviceActive {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if let listener = listener, tcpService !== listener { return }
+        if active {
             publisher = Publisher(delegate: self)
             publisher!.start(serviceName: serviceName, displayName: displayName, proto: .tcp, onPort: onPort)
         }
@@ -192,7 +212,8 @@ public class Service: ServiceDelegate {
     
     // Start up the UDP Service once we have the port (static or dynamic)
     func startUDPService(onPort: Int) throws {
-        if serviceActive && ElementalController.allowUDPService {
+        stateLock.lock(); defer { stateLock.unlock() }
+        if active && ElementalController.allowUDPService {
             if udpService == nil {
                 udpService = UDPService(service: self)
                 try udpService!.listenForConnections(onPort: onPort)
@@ -208,9 +229,15 @@ public class Service: ServiceDelegate {
         device.serviceName = serviceName
         device.isConnected = true
         addDevice(device: device)
+        guard device.udpIdentifier != 0 else {
+            device.tcpClient?.shutdown(); device.tcpClient = nil
+            throw ElementSendError.attemptToSendNoUDPID
+        }
         // Install application elements before acknowledging or reading the peer.
         // A client may send immediately after its transport connects.
         deviceConnected(device: device)
+        guard serviceActive, device.isConnected else { device.tcpClient?.shutdown(); return }
+        device.publishReception(.connected, proto: .tcp)
         do {
             try sendUDPIdentififerToDevice(device: device)
             device.tcpClient?.run()
@@ -228,7 +255,9 @@ public class Service: ServiceDelegate {
     func deviceDisconnected(device: ClientDevice) {
         device.isConnected = false
         logDebug("\(prefixForLoggingServiceNameUsing(device: device)) \(formatDeviceNameForLogging(deviceName: displayName)) Device disconnected.")
-        devices.removeValue(forKey: device.udpIdentifier)
+        stateLock.lock()
+        if deviceStorage[device.udpIdentifier] === device { deviceStorage.removeValue(forKey: device.udpIdentifier) }
+        stateLock.unlock()
         events.deviceDisconnected.executeHandler(device: device)
     }
     
@@ -250,28 +279,21 @@ public class Service: ServiceDelegate {
     func addDevice(device: ClientDevice) {
         logDebug("\(prefixForLoggingServiceNameUsing(device: device)) Adding device to collection for UDP identification")
         
-        var udpID: UInt8 = 1
-        
-        deviceIDLockQueue.sync {
-            while udpID < UInt8.max - 1 {
-                if devices.keys.contains(udpID) {
-                    udpID += 1
-                    continue
-                    
-                } else {
-                    devices[udpID] = device
-                    device.udpIdentifier = udpID
-                    break
-                }
-            }
+        stateLock.lock()
+        guard active, let udpID = (UInt8(1)...UInt8(254)).first(where: { !usedUDPIdentifiers.contains($0) }) else {
+            stateLock.unlock(); return
         }
+        usedUDPIdentifiers.insert(udpID)
+        deviceStorage[udpID] = device
+        stateLock.unlock()
+        // Do not hold the service registry lock while entering Device state.
+        device.udpIdentifier = udpID
     }
     
     func getDeviceForUDPIdentififer(udpIdentifier: UInt8) -> ClientDevice? {
-        guard let device = devices[udpIdentifier] else {
-            return nil
-        }
-        return device
+        stateLock.lock(); let device = deviceStorage[udpIdentifier]; stateLock.unlock()
+        guard let peer = device, peer.isConnected else { return nil }
+        return peer
     }
 }
 

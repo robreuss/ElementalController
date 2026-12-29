@@ -1,10 +1,11 @@
-// swift-tools-version:5.1
+// swift-tools-version:5.5
 // The swift-tools-version declares the minimum version of Swift required to build this package.
 
 import PackageDescription
 
 let package = Package(
     name: "ElementalController",
+    platforms: [.macOS(.v12), .iOS(.v15), .tvOS(.v15)],
     products: [
         .library(
             name: "ElementalController",
@@ -19,12 +20,12 @@ let package = Package(
     targets: [
         .target(
             name: "ElementalController",
-            dependencies: ["NetService", "Socket"],
-            path: ".",
-            sources: ["Sources/ElementalController"]),
+            dependencies: ["NetService", .product(name: "Socket", package: "BlueSocket")],
+            path: "Sources/ElementalController",
+            exclude: ["Info.plist"]),
         .testTarget(
             name: "ElementalControllerTests",
-            dependencies: ["ElementalController", "Socket"],
+            dependencies: ["ElementalController", .product(name: "Socket", package: "BlueSocket")],
             path: "Tests/ElementalControllerTests"),
         ]
 )

@@ -20,7 +20,7 @@ enum SystemElements: Int8 {
     case shutdownMessage = -3 // Client to server because server name is known via zeroconf
 }
 
-public enum ElementDataType: Int {
+public enum ElementDataType: Int, Sendable {
     case Int8 = 0
     case UInt8 = 1
     case Int16 = 2
@@ -67,7 +67,7 @@ public enum ElementDataType: Int {
 // is transmitted as a message by the framework.
 public class Element {
     
-    let readWriteLock = DispatchQueue(label: "net.simplyformed.elementWriteLock")
+    private let valueLock = NSLock()
     
     public typealias ElementHandler = ((Element, Device) -> Void)
     public var handler: ElementHandler?
@@ -79,10 +79,13 @@ public class Element {
     // stores for the value in order to avoid race conditions when
     // rapidly reading a value and then re-using the element for a
     // write/send.  A lock is used when writing.
-    var readValue = "" as Any
-    var writeValue = "" as Any
+    private var readValue: ElementValue?
+    private var writeValue: ElementValue?
     public var proto: Proto = .tcp
     public var useFilter: Bool = false
+    /// Configure before connecting. Disable the main-thread value mirror for an
+    /// element consumed exclusively through immutable receptions.
+    public var legacyValueDeliveryEnabled = true
     public var dataType: ElementDataType = .String
     
     // Used to avoid unwrapping
@@ -127,7 +130,8 @@ public class Element {
         var identifierAsUInt8: Int8 = Int8(identifier)
         let identifierAsData = Data(bytes: &identifierAsUInt8, count: MemoryLayout<Int8>.size)
         
-        var lengthAsUInt32: UInt32 = UInt32(serialize.count)
+        let payload = serialize
+        var lengthAsUInt32: UInt32 = UInt32(payload.count).littleEndian
         let lengthAsData = Data(bytes: &lengthAsUInt32, count: MemoryLayout<UInt32>.size)
         
         var messageData = Data()
@@ -145,7 +149,7 @@ public class Element {
             messageData.append(udpIdentifierData) // 2 bytes:  Central this element is destined for
         }
         
-        messageData.append(serialize)
+        messageData.append(payload)
         
         return messageData
     }
@@ -388,389 +392,159 @@ public class Element {
         
     }
     
-    // This is the backing store for the various type-specific properties
+    // Immutable stores are protected independently from UI delivery. Incoming
+    // values update only the read store, preserving legacy read/write behavior.
     var value: Any? {
-        get {
-            
-            switch dataType {
-            case .Bool:
-                return readValue is Bool ? readValue : nil
-            case .Int8:
-                return readValue is Int8 ? readValue : nil
-            case .UInt8:
-                return readValue is UInt8 ? readValue : nil
-            case .Int16:
-                return readValue is Int16 ? readValue : nil
-            case .UInt16:
-                return readValue is UInt16 ? readValue : nil
-            case .Int32:
-                return readValue is Int32 ? readValue : nil
-            case .UInt32:
-                return readValue is UInt32 ? readValue : nil
-            case .Int64:
-                return readValue is Int64 ? readValue : nil
-            case .UInt64:
-                return readValue is UInt64 ? readValue : nil
-            case .Float:
-                return readValue is Float ? readValue : nil
-            case .Double:
-                return readValue is Double ? readValue : nil
-            case .String:
-                return readValue is String ? readValue : nil
-            case .Data:
-                return readValue is Data ? readValue : nil
-            case .Tuple2Float:
-                return readValue is (Float, Float) ? readValue : nil
-            case .Tuple3Float:
-                return readValue is (Float, Float, Float) ? readValue : nil
-            case .Tuple4Float:
-                return readValue is (Float, Float, Float, Float) ? readValue : nil
-            case .Tuple4x4Float:
-                return readValue is (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float) ? readValue : nil
-            }
-        }
+        get { valueLock.lock(); defer { valueLock.unlock() }; return readValue?.anyValue }
         set {
-            readWriteLock.sync {
-                writeValue = newValue as Any
-                readValue = newValue as Any
-            }
-            
+            let captured = ElementValue(any: newValue, dataType: dataType)
+            valueLock.lock(); writeValue = captured; readValue = captured; valueLock.unlock()
         }
     }
-    
-    
-    // MARK: -
-    
+
+    /// Captures the currently visible value without sharing mutable Element state.
+    public var immutableValue: ElementValue? {
+        valueLock.lock(); defer { valueLock.unlock() }; return readValue
+    }
+
+    /// Sets an outgoing value with an explicit type check. The frame is captured
+    /// by send submission; changing this Element afterward does not change it.
+    public func setValue(_ value: ElementValue) throws {
+        guard value.dataType == dataType else { throw ReceptionError.typeMismatch }
+        valueLock.lock(); writeValue = value; readValue = value; valueLock.unlock()
+    }
+
+    internal func snapshotValue() -> ElementValue? {
+        valueLock.lock(); defer { valueLock.unlock() }; return writeValue
+    }
+
+    internal func applyReceived(_ value: ElementValue) {
+        precondition(value.dataType == dataType, "Received value does not match element type")
+        valueLock.lock(); readValue = value; valueLock.unlock()
+    }
+
     var serialize: Data {
-        
         get {
-            
-            let error = "\(displayName) (\(identifier)) nil encountered when encoding value as data (possible type error)."
-            
-            switch dataType {
-                
-            case .Bool:
-                if var value = writeValue as? Bool {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Bool element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Int8:
-                if var value = writeValue as? Int8 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Int8 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .UInt8:
-                if var value = writeValue as? UInt8 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding UInt8 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Int16:
-                
-                if var value = writeValue as? Int16 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Int16 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .UInt16:
-                
-                if var value = writeValue as? UInt16 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding UInt16 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Int32:
-                
-                if var value = writeValue as? Int32 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Int32 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .UInt32:
-                
-                if var value = writeValue as? UInt32 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding UInt32 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Int64:
-                
-                if var value = writeValue as? Int64 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Int64 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .UInt64:
-                
-                if var value = writeValue as? UInt64 {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding UInt64 element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Float:
-                
-                if var value = writeValue as? Float {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Float element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Double:
-                
-                if var value = writeValue as? Double {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Double element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Data:
-                
-                if let value = writeValue as? Data {
-                    return value
-                } else {
-                    logError("Type error encoding Data element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .String:
-                
-                var returnData = Data()
-                readWriteLock.sync {
-                    if let myData = (writeValue as! String).data(using: String.Encoding.utf8) {
-                        returnData = myData
-                    } else {
-                        logError("Element got nil when expecting string data")
-                        returnData = Data()
-                    }
-                }
-                return returnData
-                
-            case .Tuple2Float:
-                
-                if var value = writeValue as? (Float, Float) {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Data element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-            case .Tuple3Float:
-                
-                if var value = writeValue as? (Float, Float, Float) {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Data element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-                
-            case .Tuple4Float:
-                
-                if var value = writeValue as? (Float, Float, Float, Float) {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Data element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
-                
-            case .Tuple4x4Float:
-                
-                if var value = writeValue as? (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float) {
-                    return Data(bytes: &value, count: MemoryLayout.size(ofValue: value))
-                } else {
-                    logError("Type error encoding Data element: \"\(displayName)\"")
-                    fatalError()
-                }
-                
+            guard let captured = snapshotValue() else {
+                preconditionFailure("\(displayName) (\(identifier)) has no outgoing value or the wrong value type")
             }
+            return captured.serialized()
         }
-        
         set {
-            readWriteLock.sync {
-                
-                switch dataType {
-                case .Bool:
-                    let int = Element.boolValue(data: newValue)
-                    readValue = int as Any
-                    
-                case .Int8:
-                    let int = Element.int8Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .UInt8:
-                    let int = Element.uint8Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .Int16:
-                    
-                    let int = Element.int16Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .UInt16:
-                    
-                    let int = Element.uint16Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .Int32:
-                    
-                    let int = Element.int32Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .UInt32:
-                    
-                    let int = Element.uint32Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .Int64:
-                    
-                    let int = Element.int64Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .UInt64:
-                    
-                    let int = Element.uint64Value(data: newValue)
-                    readValue = int as Any
-                    
-                case .Float:
-                    
-                    let float = Element.floatValue(data: newValue)
-                    readValue = float as Any
-                    
-                case .Double:
-                    
-                    let double = Element.doubleValue(data: newValue)
-                    readValue = double as Any
-                    
-                case .Data:
-                    readValue = newValue as Any
-                    
-                case .String:
-                    if let s = String(data: newValue, encoding: String.Encoding.utf8) {
-                        readValue = s
-                    } else {
-                        logError("\(displayName) (\(identifier)) Element of type \(dataType) got nil while encoding to bytes")
-                        
-                    }
-                case .Tuple2Float:
-                    let tuple = Element.tuple2Value(data: newValue)
-                    readValue = tuple as Any
-                    
-                case .Tuple3Float:
-                    let tuple = Element.tuple3Value(data: newValue)
-                    readValue = tuple as Any
-                    
-                case .Tuple4Float:
-                    let tuple = Element.tuple4Value(data: newValue)
-                    readValue = tuple as Any
-                    
-                case .Tuple4x4Float:
-                    let tuple = Element.tuple4x4Value(data: newValue)
-                    readValue = tuple as Any
-                }
+            guard let captured = try? ElementValue(dataType: dataType, payload: newValue) else {
+                logError("\(displayName) (\(identifier)) received invalid \(dataType) payload")
+                return
             }
+            applyReceived(captured)
         }
     }
-    
-    
+
     // MARK: -
     // MARK: Convert Data to typed values
     
     static func boolValue(data: Data) -> Bool {
-        return data.withUnsafeBytes { (ptr: UnsafePointer<Bool>) -> Bool in
-            ptr.pointee
+        guard case .bool(let value) = try? ElementValue(dataType: .Bool, payload: data) else {
+            preconditionFailure("Invalid Bool payload")
         }
+        return value
     }
-    
+
     static func int8Value(data: Data) -> Int8 {
-        return Int8(bitPattern: UInt8(littleEndian: data.withUnsafeBytes { $0.pointee }))
+        guard case .int8(let value) = try? ElementValue(dataType: .Int8, payload: data) else {
+            preconditionFailure("Invalid Int8 payload")
+        }
+        return value
     }
-    
+
     static func uint8Value(data: Data) -> UInt8 {
-        return data.withUnsafeBytes { (ptr: UnsafePointer<UInt8>) -> UInt8 in
-            ptr.pointee
+        guard case .uint8(let value) = try? ElementValue(dataType: .UInt8, payload: data) else {
+            preconditionFailure("Invalid UInt8 payload")
         }
+        return value
     }
-    
+
     static func int16Value(data: Data) -> Int16 {
-        return Int16(bitPattern: UInt16(littleEndian: data.withUnsafeBytes { $0.pointee }))
+        guard case .int16(let value) = try? ElementValue(dataType: .Int16, payload: data) else {
+            preconditionFailure("Invalid Int16 payload")
+        }
+        return value
     }
-    
-    // TODO: Update other functions to use this pattern
+
     static func uint16Value(data: Data) -> UInt16 {
-        return data.withUnsafeBytes { (ptr: UnsafePointer<UInt16>) -> UInt16 in
-            ptr.pointee
+        guard case .uint16(let value) = try? ElementValue(dataType: .UInt16, payload: data) else {
+            preconditionFailure("Invalid UInt16 payload")
         }
+        return value
     }
-    
+
     static func int32Value(data: Data) -> Int32 {
-        return Int32(bitPattern: UInt32(littleEndian: data.withUnsafeBytes { $0.pointee }))
+        guard case .int32(let value) = try? ElementValue(dataType: .Int32, payload: data) else {
+            preconditionFailure("Invalid Int32 payload")
+        }
+        return value
     }
-    
+
     static func uint32Value(data: Data) -> UInt32 {
-        return data.withUnsafeBytes { (ptr: UnsafePointer<UInt32>) -> UInt32 in
-            ptr.pointee
+        guard case .uint32(let value) = try? ElementValue(dataType: .UInt32, payload: data) else {
+            preconditionFailure("Invalid UInt32 payload")
         }
+        return value
     }
-    
+
     static func int64Value(data: Data) -> Int64 {
-        return Int64(bitPattern: UInt64(littleEndian: data.withUnsafeBytes { $0.pointee }))
-    }
-    
-    static func uint64Value(data: Data) -> UInt64 {
-        return data.withUnsafeBytes { (ptr: UnsafePointer<UInt64>) -> UInt64 in
-            ptr.pointee
+        guard case .int64(let value) = try? ElementValue(dataType: .Int64, payload: data) else {
+            preconditionFailure("Invalid Int64 payload")
         }
+        return value
     }
-    
+
+    static func uint64Value(data: Data) -> UInt64 {
+        guard case .uint64(let value) = try? ElementValue(dataType: .UInt64, payload: data) else {
+            preconditionFailure("Invalid UInt64 payload")
+        }
+        return value
+    }
+
     static func floatValue(data: Data) -> Float {
-        return Float(bitPattern: UInt32(littleEndian: data.withUnsafeBytes { $0.pointee }))
+        guard case .float(let value) = try? ElementValue(dataType: .Float, payload: data) else {
+            preconditionFailure("Invalid Float payload")
+        }
+        return value
     }
-    
+
     static func doubleValue(data: Data) -> Double {
-        return Double(bitPattern: UInt64(littleEndian: data.withUnsafeBytes { $0.pointee }))
+        guard case .double(let value) = try? ElementValue(dataType: .Double, payload: data) else {
+            preconditionFailure("Invalid Double payload")
+        }
+        return value
     }
 
     static func tuple2Value(data: Data) -> (Float, Float) {
-        return data.withUnsafeBytes { $0.load(as: (Float, Float).self)
+        guard case .tuple2(let v0, let v1) = try? ElementValue(dataType: .Tuple2Float, payload: data) else {
+            preconditionFailure("Invalid Tuple2Float payload")
         }
+        return (v0, v1)
     }
-        
+
     static func tuple3Value(data: Data) -> (Float, Float, Float) {
-        return data.withUnsafeBytes { $0.load(as: (Float, Float, Float).self)
+        guard case .tuple3(let v0, let v1, let v2) = try? ElementValue(dataType: .Tuple3Float, payload: data) else {
+            preconditionFailure("Invalid Tuple3Float payload")
         }
+        return (v0, v1, v2)
     }
 
     static func tuple4Value(data: Data) -> (Float, Float, Float, Float) {
-        return data.withUnsafeBytes { $0.load(as: (Float, Float, Float, Float).self)
+        guard case .tuple4(let v0, let v1, let v2, let v3) = try? ElementValue(dataType: .Tuple4Float, payload: data) else {
+            preconditionFailure("Invalid Tuple4Float payload")
         }
+        return (v0, v1, v2, v3)
     }
-    
+
     static func tuple4x4Value(data: Data) -> (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float) {
-        return data.withUnsafeBytes { $0.load(as: (Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float, Float).self)
+        guard case .tuple4x4(let v0, let v1, let v2, let v3, let v4, let v5, let v6, let v7, let v8, let v9, let v10, let v11, let v12, let v13, let v14, let v15) = try? ElementValue(dataType: .Tuple4x4Float, payload: data) else {
+            preconditionFailure("Invalid Tuple4x4Float payload")
         }
+        return (v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15)
     }
 
 }

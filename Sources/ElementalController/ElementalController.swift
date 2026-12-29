@@ -22,7 +22,7 @@ import NetService
 
 let NETSERVICE_RESOLVE_TIMEOUT = 5.0
 
-public enum Proto {
+public enum Proto: Sendable {
     case tcp
     case udp
     

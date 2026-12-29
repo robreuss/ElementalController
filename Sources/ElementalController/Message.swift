@@ -97,7 +97,7 @@ class Message {
         // client and server).  This can be disabled to save bandwidth.
         if ElementalController.requireHeaderIdentifier {
             if data.count >= HEADER_ID_LENGTH {
-                var headerID = data.subdata(in: dataPointer..<HEADER_ID_LENGTH)
+                let headerID = data.subdata(in: dataPointer..<HEADER_ID_LENGTH)
 
                 
                 let headerIDValue = headerID.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> UInt32 in
@@ -148,14 +148,15 @@ class Message {
         
         let lengthOfValueAsData = data.subdata(in: dataPointer..<dataPointer + ELEMENT_VALUE_LENGTH)
         lengthOfValue = Int(Element.uint32Value(data: lengthOfValueAsData))
-        if lengthOfValue < 1 {
-            return malformedMessageResponse(details: "Element (\(elementIdentifier)) length of value is less than 1.", proto: proto, device: device)
+        if lengthOfValue > device.maximumFramePayloadBytes {
+            device.recordConnectionError(ConnectionDeliveryError.frameTooLarge)
+            return malformedMessageResponse(details: "Frame exceeds configured payload limit", proto: proto, device: device)
         }
         dataPointer += ELEMENT_VALUE_LENGTH
         
         if proto == .udp {
             let udpIdentifierAsData = data.subdata(in: dataPointer..<dataPointer + UDP_ID_LENGTH)
-            udpIdentifier = UInt8(Element.uint32Value(data: udpIdentifierAsData))
+            udpIdentifier = Element.uint8Value(data: udpIdentifierAsData)
             dataPointer += UDP_ID_LENGTH
         }
         
@@ -174,7 +175,7 @@ class Message {
             return malformedMessageResponse(details: "Length of data is inadequate to the header indication of length.", proto: proto, device: device)
         }
         
-        var elementValueData: Data = data.subdata(in: dataPointer..<dataPointer + lengthOfValue)
+        let elementValueData: Data = data.subdata(in: dataPointer..<dataPointer + lengthOfValue)
         let dataRemainingAfterCurrentElement = data.subdata(in: dataPointer + lengthOfValue..<data.count)
         
         // TODO: Re-enable performance testing

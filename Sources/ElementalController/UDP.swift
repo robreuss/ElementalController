@@ -12,6 +12,7 @@ import Socket
 class UDPClient {
 
     var device: Device
+    private let socketLock = NSLock()
     
     // Once the socket is open, client needs this to send data
     var remoteAddress: Socket.Address?
@@ -26,6 +27,7 @@ class UDPClient {
         
         do {
             try self.socket = Socket.create(family: ElementalController.protocolFamily, type: Socket.SocketType.datagram, proto: Socket.SocketProtocol.udp)
+            try self.socket?.setBlocking(mode: false)
         } catch {
             guard error is Socket.Error else {
                 logDebug("\(serviceNameForLogging(device: device)) Error while creating UDP socket: \(error.localizedDescription)")
@@ -37,6 +39,7 @@ class UDPClient {
     }
     
     func shutdown() {
+        socketLock.lock(); defer { socketLock.unlock() }
         logDebug("\(serviceNameForLogging(device: device)) UDP client shutting down at server request")
         if let s = socket {
             s.close()
@@ -47,22 +50,18 @@ class UDPClient {
     }
     
     func sendElement(element: Element) throws {
-        do {
-            if let s = socket {
-                _ = try s.write(from: element.encodeAsMessage(udpIdentifier: device.udpIdentifier), to: remoteAddress!)
-            } else {
-                logError("\(serviceNameForLogging(device: device)) UDP Attempt to write against nil UDP socket")
-                throw ElementSendError.attemptToSendWithNoUDPSocket
-            }
-        } catch {
-            guard error is Socket.Error else {
-                logDebug("\(serviceNameForLogging(device: device)) UDP failure to write element \(element.identifier) to socket with remote address \(String(describing: remoteAddress)) with error \(error.localizedDescription)")
-                throw ElementSendError.attemptToSendUnknownError
-            }
-            logError("\(serviceNameForLogging(device: device)) UDP send error: \(error)")
-            throw ElementSendError.attemptToSendUnknownError
-        }
+        try sendFrame(element.encodeAsMessage(udpIdentifier: device.udpIdentifier))
     }
+
+    func sendFrame(_ frame: Data) throws {
+        socketLock.lock(); defer { socketLock.unlock() }
+        guard let socket = socket, let address = remoteAddress, socket.socketfd >= 0 else {
+            throw ElementSendError.attemptToSendWithNoUDPSocket
+        }
+        let sent = try socket.write(from: frame, to: address)
+        guard sent == frame.count else { throw ElementSendError.attemptToSendWithUDPError }
+    }
+
 }
 
 // MARK: -
@@ -73,8 +72,15 @@ internal protocol NetworkUDPServerDelegate {
 
 open class UDPService {
     var serviceName = "" // For logging purposes
-    var socket: Socket?
-    var shouldKeepRunning = true
+    private let stateLock = NSLock()
+    private var serviceSocket: Socket?
+    private var running = true
+    var socket: Socket? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return serviceSocket }
+    }
+    var shouldKeepRunning: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return running }
+    }
     var service: Service // Delegate
     
     init(service: Service) {
@@ -83,33 +89,27 @@ open class UDPService {
     }
     
     func shutdown() {
-        // Only do shutdown procedures if we haven't shutdown already
-        // TODO: Should have an event handler here
-        if shouldKeepRunning {
-            logDebug("\(prefixForLogging(serviceName: serviceName, proto: .udp)) Shutting down UDP Server")
-            shouldKeepRunning = false
-            socket?.close()
-        }
+        stateLock.lock()
+        running = false
+        let retiring = serviceSocket; serviceSocket = nil
+        stateLock.unlock()
+        // POSIX shutdown wakes a blocked datagram receive before descriptor close.
+        // The helper performs descriptor shutdown for either socket transport.
+        if let retiring = retiring { closeTCPSocket(retiring) }
     }
     
     // Port is passed in based on what port was set or dynamically
     // assigned for TCP.  Both protocols run on the same defined port.
     func listenForConnections(onPort: Int) throws {
         let queue = DispatchQueue.global(qos: .userInteractive)
-        queue.async { [unowned self] in
+        queue.async { [self] in
             
             do {
-                try self.socket = Socket.create(family: ElementalController.protocolFamily, type: Socket.SocketType.datagram, proto: Socket.SocketProtocol.udp)
-
-                guard let socket = self.socket else {
-                    logError("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) Failure to unwrap UDP socket")
-                    self.shouldKeepRunning = false
-                    try (DispatchQueue.main).sync {
-                        try self.service.failedToPublish(proto: .udp)
-                        return
-                    }
-                    return // Compiler insists on this
-                }
+                let socket = try Socket.create(family: ElementalController.protocolFamily, type: Socket.SocketType.datagram, proto: Socket.SocketProtocol.udp)
+                self.stateLock.lock()
+                guard self.running else { self.stateLock.unlock(); socket.close(); return }
+                self.serviceSocket = socket
+                self.stateLock.unlock()
 
                 logDebug("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) UDP service listening on port \(onPort)")
       
@@ -117,6 +117,9 @@ open class UDPService {
                 var messageDataBuffer = Data(capacity: ElementalController.UDPBufferSize)
                 
                 while self.shouldKeepRunning {
+                    // A UDP datagram is a complete envelope. Never append a later
+                    // packet to an unknown, malformed or incomplete earlier one.
+                    messageDataBuffer.removeAll(keepingCapacity: true)
                     let (bytesRead, _) = try socket.listen(forMessage: &messageDataBuffer, on: onPort)
                     if bytesRead >= ElementalController.UDPBufferSize {
                         logError("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) Your UDP messages are exceeding the UDPBufferSize and may not be well-formed.")
@@ -124,6 +127,7 @@ open class UDPService {
                         logError("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) Use UDP for smaller messages that don't require reliable delivery, such as streams of Doubles representing motion data.")
                     }
                     
+                    let receivedAt = DispatchTime.now().uptimeNanoseconds
                     // Adjust where we look for the UDP ID depending if the header ID is enabled.
                     var udpIdentifierBegins = UDP_ID_BEGINS
                     if !ElementalController.requireHeaderIdentifier { udpIdentifierBegins -= HEADER_ID_LENGTH }
@@ -133,7 +137,7 @@ open class UDPService {
                         logError("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) Received malformed element message.  Clearing buffer.")
                         messageDataBuffer = Data(capacity: ElementalController.UDPBufferSize)
                     } else {
-                        while messageDataBuffer.count > 0, self.shouldKeepRunning {
+                        while messageDataBuffer.count >= udpIdentifierBegins + UDP_ID_LENGTH, self.shouldKeepRunning {
                             // Get the UDP identifier so we know what client device is connecting
                             let udpIdentifierData = messageDataBuffer.subdata(in: udpIdentifierBegins..<udpIdentifierBegins + UDP_ID_LENGTH)
                             let udpIdentifier = UInt8(Element.uint8Value(data: udpIdentifierData))
@@ -151,10 +155,11 @@ open class UDPService {
                                 } else {
                                     // Process the identity and value of the element, and in turn, call handlers
                                     // Execution won't be put back on the main thread until the handlers are called
-                                    d.processMessageIntoElement(identifier: identifier, valueData: valueData)
+                                    d.processMessageIntoElement(identifier: identifier, valueData: valueData, proto: .udp, generation: d.connectionGeneration, receivedAt: receivedAt)
                                 }
                             } else {
                                 logError("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) Unable to find device for processing UDP message.")
+                                break
                             }
                         }
                     }
@@ -167,9 +172,6 @@ open class UDPService {
             } catch {
                 guard error is Socket.Error else {
                     logDebug("\(prefixForLogging(serviceName: self.serviceName, proto: .udp)) UDP server stopped on error: \(error.localizedDescription)")
-                    (DispatchQueue.main).sync {
-                        return
-                    }
                     return // TODO: Add throw here to silence compiler warning when this is absent
                 }
             }

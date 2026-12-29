@@ -11,9 +11,16 @@ import Socket
 
 class TCPService {
     var parentService: Service
-    var listenerSocket: Socket?
+    private let listenerLock = NSLock()
+    private var listener: Socket?
+    var listenerSocket: Socket? {
+        get { listenerLock.lock(); defer { listenerLock.unlock() }; return listener }
+    }
     var isListening: Bool = false
-    var continueRunning = true
+    private var running = true
+    var continueRunning: Bool {
+        get { listenerLock.lock(); defer { listenerLock.unlock() }; return running }
+    }
     let socketLockQueue = DispatchQueue(label: "net.simplyformed.socketLockQueue")
     
     init(parentServer: Service) {
@@ -32,32 +39,27 @@ class TCPService {
         
         queue.async {
             do {
-                // Create a socket...
-                logVerbose("Setting up IPv6 socket")
-                try self.listenerSocket = Socket.create(family: ElementalController.protocolFamily)
-                guard let socket = self.listenerSocket else {
-                    logDebug("\(prefixForLogging(serviceName: self.parentService.serviceName, proto: .tcp)) Unable to unwrap socket...")
-                    (DispatchQueue.main).sync {
-                        return
-                    }
-                    return
-                }
-                
-                try socket.listen(on: onPort)
-                
+                let socket = try Socket.create(family: ElementalController.protocolFamily)
+                self.listenerLock.lock()
+                guard self.running else { self.listenerLock.unlock(); socket.close(); return }
+                do { try socket.listen(on: onPort) }
+                catch { self.listenerLock.unlock(); socket.close(); throw error }
+                self.listener = socket
                 self.isListening = true
-                
+                self.listenerLock.unlock()
+
                 //logDebug("*************************************************************************")
                 logDebug("\(prefixForLogging(serviceName: self.parentService.serviceName, proto: .tcp)) TCP service listening on port \(socket.listeningPort)")
                 //logDebug("*************************************************************************")
 
+                guard self.continueRunning, self.parentService.ownsListener(self) else { socket.close(); return }
                 try self.parentService.startUDPService(onPort: Int(socket.listeningPort))
                 sleep(1) // Give UDP a second to startup before we advertise
-                self.parentService.publishTCPServiceAdvertisment(onPort: Int(socket.listeningPort))
+                guard self.continueRunning, self.parentService.ownsListener(self) else { socket.close(); return }
+                self.parentService.publishTCPServiceAdvertisment(onPort: Int(socket.listeningPort), from: self)
 
                 
-                repeat {
-
+                while self.continueRunning {
                     do {
                         let newSocket = try socket.acceptClientConnection()
 
@@ -68,14 +70,11 @@ class TCPService {
                     }
 
                     
-                } while self.continueRunning
+                }
                 
             } catch {
                 guard let socketError = error as? Socket.Error else { logDebug("\(prefixForLogging(serviceName: self.parentService.serviceName, proto: .tcp)) TCPServer: Unexpected error...")
                     self.isListening = false
-                    (DispatchQueue.main).sync {
-                        return
-                    }
                     return
                 }
                 
@@ -89,12 +88,11 @@ class TCPService {
     
     func shutdown() {
         logDebug("\(prefixForLogging(serviceName: parentService.serviceName, proto: .tcp)) Shutting down TCP server listener")
-        continueRunning = false
-        if let ls = listenerSocket {
-            ls.close()
-        } else {
-            logError("\(prefixForLogging(serviceName: parentService.serviceName, proto: .tcp)) Nil listenerSocket, unable to close")
-        }
+        listenerLock.lock()
+        running = false
+        let socket = listener; listener = nil; isListening = false
+        listenerLock.unlock()
+        socket?.close()
 
     }
 }
@@ -103,6 +101,7 @@ class TCPService {
 
 class TCPClient {
     var device: Device
+    var generation: UInt64 = 0
     var socket: Socket
     private let stateLock = NSLock()
     private let writeLock = NSLock()
@@ -137,20 +136,25 @@ class TCPClient {
     func send(element: Element) throws {
         // Snapshot mutable elements before another producer can update them.
         let data = element.encodeAsMessage(udpIdentifier: device.udpIdentifier)
-        do { try writeFrame(data) }
+        try sendFrame(data)
+    }
+
+    func sendFrame(_ data: Data, cancelled: () -> Bool = { false }) throws {
+        do { try writeFrame(data, cancelled: cancelled) }
         catch {
             disconnect()
             throw error
         }
     }
 
-    private func writeFrame(_ data: Data) throws {
+    private func writeFrame(_ data: Data, cancelled: () -> Bool) throws {
         writeLock.lock(); defer { writeLock.unlock() }
+        if cancelled() { throw CancellationError() }
         guard connected else { throw ElementSendError.attemptToSendNoConnection }
         // Small control frames get 200 ms; large image/file frames get a
         // bounded size allowance, never an unlimited blocking write.
         try writeTCPFrame(data, descriptor: socket.socketfd,
-                          timeout: max(0.2, min(2, Double(data.count)/500_000)))
+                          timeout: max(0.2, min(2, Double(data.count)/500_000)), cancelled: cancelled)
     }
 
     private func endConnection(notify: Bool) {
@@ -165,13 +169,8 @@ class TCPClient {
         readLock.unlock()
         writeLock.unlock()
         guard wasOpen && notify else { return }
-        DispatchQueue.main.async {
-            // A delayed callback from an old socket cannot retire its replacement.
-            guard self.device.tcpClient === self else { return }
-            self.device.tcpClient = nil
-            if let server = self.device as? ServerDevice { server.disconnected() }
-            else { self.device.lostConnection() }
-        }
+        // Truth and independent subscriptions advance before deferred UI callbacks.
+        self.device.retire(self)
     }
 
     func disconnect() { endConnection(notify: true) }
@@ -193,15 +192,20 @@ class TCPClient {
                     self.readLock.unlock()
                     guard let data = chunk else { self.disconnect(); break }
                     if data.isEmpty { continue }
+                    let receivedAt = DispatchTime.now().uptimeNanoseconds
+                    guard messageDataBuffer.count <= self.device.maximumFramePayloadBytes + 65545 - data.count else {
+                        self.device.recordConnectionError(ConnectionDeliveryError.frameTooLarge)
+                        self.disconnect(); break
+                    }
                     messageDataBuffer.append(data)
                     while !messageDataBuffer.isEmpty && self.shouldKeepRunning {
-                        let (identifier, _, valueData, remainingData) = self.device.tcpMessage.process(data: messageDataBuffer, proto: .tcp, device: self.device)
+                        let (identifier, _, valueData, remainingData) = self.message!.process(data: messageDataBuffer, proto: .tcp, device: self.device)
                         messageDataBuffer = remainingData
                         if identifier == MALFORMED_MESSAGE_IDENTIFIER {
                             self.disconnect(); break
                         }
                         if identifier == MORE_DATA_REQUIRED { break }
-                        self.device.processMessageIntoElement(identifier: identifier, valueData: valueData)
+                        self.device.processMessageIntoElement(identifier: identifier, valueData: valueData, proto: .tcp, generation: self.generation, receivedAt: receivedAt)
                     }
                 }
             } catch { self.disconnect() }
@@ -222,7 +226,7 @@ protocol TCPClientConnectorDelegate {
 class TCPClientConnector {
     static let bufferSize = 4096
     
-    var device: ServerDevice?
+    weak var device: ServerDevice?
     var continueRunning = true
     var socket: Socket?
     let socketLockQueue = DispatchQueue(label: "net.simplyformed.socketLockQueue")
@@ -262,29 +266,30 @@ class TCPClientConnector {
                 candidate.readBufferSize = device?.tcpSocketReadBufferSize ?? 4096
                 do { try candidate.connect(to: address, port: Int32(port), timeout: 1500) }
                 catch { candidate.close(); throw error }
-                DispatchQueue.main.async {
-                    guard !self.isCancelled, let device = self.device,
-                          device.tcpClientConnector == nil || device.tcpClientConnector === self else {
-                        candidate.close(); return
-                    }
+                guard let device = self.device else { candidate.close(); return }
+                device.stateLock.lock(); defer { device.stateLock.unlock() }
+                guard !self.isCancelled,
+                      device.tcpClientConnector == nil || device.tcpClientConnector === self else {
+                    candidate.close(); return
+                }
+                do {
+                    let client = try TCPClient(device: device, socket: candidate)
+                    client.generation = device.connectionGeneration
+                    self.connection = client; device.tcpClient = client
                     do {
-                        let client = try TCPClient(device: device, socket: candidate)
-                        self.connection = client; device.tcpClient = client
-                        do {
-                            try device.connectSuccess(proto: .tcp)
-                            client.run()
-                        } catch { client.disconnect() }
-                    } catch {
-                        candidate.close()
-                        device.connectFailed(proto: .tcp)
-                    }
+                        try device.connectSuccess(proto: .tcp)
+                        client.run()
+                    } catch { client.disconnect() }
+                } catch {
+                    candidate.close()
+                    device.connectFailed(proto: .tcp)
                 }
             } catch {
-                DispatchQueue.main.async {
-                    guard !self.isCancelled else { return }
-                    if self.device?.tcpClientConnector === self { self.device?.tcpClientConnector = nil }
-                    self.device?.connectFailed(proto: .tcp)
-                }
+                guard let device = self.device else { return }
+                device.stateLock.lock(); defer { device.stateLock.unlock() }
+                guard !self.isCancelled,
+                      device.tcpClientConnector == nil || device.tcpClientConnector === self else { return }
+                device.connectFailed(proto: .tcp)
             }
         }
     }

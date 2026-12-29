@@ -12,6 +12,15 @@ final class ReconnectionTests: XCTestCase {
     private final class DiscoveryFixture: Browser {
         var starts = 0
         override func startBrowsing() { starts += 1; isBrowsing = true }
+        override func stopBrowsing() {
+            // This fixture never starts either discovery backend. Remove its
+            // synthetic state before exercising the real retry cancellation;
+            // Linux NetService.stop requires a backend serviceRef to exist.
+            netService?.delegate = nil
+            netService = nil
+            isBrowsing = false
+            super.stopBrowsing()
+        }
     }
 
     func testResolveFailureRetriesAndExplicitStopCancelsRetry() {

@@ -17,12 +17,13 @@ enum TCPFrameWriteError: Error { case timedOut, failed(Int32) }
 
 /// A whole-frame deadline, including partial writes, on an O_NONBLOCK socket.
 /// Callers serialize complete frames and handle read readiness separately.
-func writeTCPFrame(_ data: Data, descriptor: Int32, timeout: TimeInterval = 0.2) throws {
+func writeTCPFrame(_ data: Data, descriptor: Int32, timeout: TimeInterval = 0.2, cancelled: () -> Bool = { false }) throws {
     let deadline = ProcessInfo.processInfo.systemUptime + timeout
     try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
         guard let base = bytes.baseAddress else { return }
         var offset = 0
         while offset < bytes.count {
+            if cancelled() { throw CancellationError() }
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw TCPFrameWriteError.timedOut }
             #if os(Linux)
             let count = Glibc.send(descriptor, base.advanced(by: offset), bytes.count-offset, Int32(MSG_DONTWAIT | MSG_NOSIGNAL))
@@ -36,7 +37,7 @@ func writeTCPFrame(_ data: Data, descriptor: Int32, timeout: TimeInterval = 0.2)
             let remaining = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { throw TCPFrameWriteError.timedOut }
             var descriptor = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
-            let result = poll(&descriptor, 1, Int32(max(1, min(200, ceil(remaining*1000)))))
+            let result = poll(&descriptor, 1, Int32(max(1, min(25, ceil(remaining*1000)))))
             if result < 0 && errno != EINTR { throw TCPFrameWriteError.failed(errno) }
         }
     }
