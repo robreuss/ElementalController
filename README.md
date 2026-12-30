@@ -134,6 +134,8 @@ RunLoop.main.run()
 
 Existing `device.send(element:)` calls continue to work. Their outgoing payload is captured once for both the length and bytes. Concurrent producers should prefer immutable sends: setting a shared element and sending it are still two separate application operations. Keep element definitions (`identifier`, `dataType`, `proto`) stable after connection setup. Mutable legacy objects are not transferable concurrency-safe snapshots.
 
+For an accepted service-side device, `connectedPeerAddress` reports the actual TCP peer address; it is empty for devices that are not accepted peers. Use it when returning a peer-specific endpoint rather than trusting an address claimed inside an application message. `device.closeConnection()` retires only that device's connection and notifies observers. Closing one accepted peer preserves the listener and other clients; on a `ServerDevice` it uses the existing disconnect path.
+
 ## Buffering, ordering and freshness
 
 - Every `Reception` contains an immutable `ElementValue`, stable device ID, connection generation, sequence number, transport and local monotonic receipt time. All 17 wire value types are represented, including float tuples and the 16-component matrix.

@@ -220,7 +220,21 @@ public class Device: Hashable, Equatable {
     
     public var remoteServerAddress: String = ""
     public var remoteServerPort: Int = 0
-    var address: String = ""
+    private var acceptedAddress = ""
+    var address: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return acceptedAddress }
+        set { stateLock.lock(); acceptedAddress = newValue; stateLock.unlock() }
+    }
+    /// Actual accepted TCP peer, rather than an address claimed in an application payload.
+    /// Empty for a device that is not an accepted service-side peer.
+    public var connectedPeerAddress: String { address }
+
+    /// Retire this device's connection and notify independent/legacy observers.
+    /// On a service this closes one peer, without stopping the listener or other clients.
+    public func closeConnection() {
+        if let server = self as? ServerDevice { server.disconnect() }
+        else { tcpClient?.disconnect() }
+    }
     
     public var events = DeviceEventTypes()
     
