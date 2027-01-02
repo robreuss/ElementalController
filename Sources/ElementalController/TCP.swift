@@ -289,6 +289,7 @@ class TCPClientConnector {
                 device.stateLock.lock(); defer { device.stateLock.unlock() }
                 guard !self.isCancelled,
                       device.tcpClientConnector == nil || device.tcpClientConnector === self else { return }
+                logError("TCP connection for \(device.serviceName) to \(address):\(port) failed: \(error)")
                 device.connectFailed(proto: .tcp)
             }
         }
